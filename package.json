@@ -36,7 +36,10 @@
   "engines": {
     "node": ">=16.7.0"
   },
-  "dependencies": {},
+  "dependencies": {
+    "ajv": "^8.17.1",
+    "better-sqlite3": "^12.4.1"
+  },
   "devDependencies": {
     "esbuild": "^0.24.0"
   },
