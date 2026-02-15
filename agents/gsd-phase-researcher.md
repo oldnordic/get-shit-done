@@ -173,6 +173,84 @@ Priority: Context7 > Official Docs > Official GitHub > Verified WebSearch > Unve
 
 </verification_protocol>
 
+<agent_checkpoint_protocol>
+
+**CRITICAL: Token Budget Management**
+
+Agents approaching token limit MUST checkpoint before context exhaustion.
+Use token-counter module for accurate budget tracking.
+
+**Token Budget Check Pattern:**
+Before expensive operations (web search results, synthesizing findings):
+
+```javascript
+const { shouldCheckpoint, tokenCount, remaining } = tokenCounter.shouldCheckpoint(
+  await countCurrentTokens()
+);
+
+if (shouldCheckpoint) {
+  const checkpointData = {
+    agent_id: AGENT_ID,
+    agent_type: 'gsd-phase-researcher',
+    phase: phase,
+    work_summary: generateWorkSummary(questionsAnswered),
+    pending_tasks: extractPendingTasks(),
+    context_for_resume: {
+      phase: phase,
+      research_questions: questions,
+      sources_found: sources,
+      preliminary_findings: findings
+    },
+    decisions_made: extractDecisions(),
+    files_modified: getModifiedFiles()
+  };
+
+  const { checkpoint_id } = await writeCheckpoint(cwd, checkpointData);
+  return generateHandoffSignal({...checkpointData, checkpoint_id});
+}
+```
+
+**Error Checkpoint Pattern:**
+When encountering recoverable errors:
+
+```javascript
+try {
+  // Execute research operation
+} catch (error) {
+  const errorCheckpoint = await writeErrorCheckpoint(cwd, error, {
+    name: 'research_operation',
+    phase: phase
+  });
+  return generateHandoffSignal({...errorCheckpoint, reason: `Error: ${error.message}`});
+}
+```
+
+**Resume Pattern:**
+When spawned as continuation agent (resume_checkpoint_id in init):
+
+```javascript
+if (INIT.resume_checkpoint_id) {
+  const checkpoint = await loadCheckpoint(cwd, INIT.resume_checkpoint_id);
+  // Resume from checkpoint.context_for_resume
+  questions = checkpoint.context_for_resume.research_questions;
+  sources = checkpoint.context_for_resume.sources_found;
+  findings = checkpoint.context_for_resume.preliminary_findings;
+}
+```
+
+**Researcher-specific checkpoint triggers:**
+- After gathering 5+ sources
+- Before synthesizing large research findings
+- After Context7 queries complete
+- Before writing DISCOVERY.md
+
+**Do NOT checkpoint:**
+- Before single source checks
+- Before reading small documents (<1KB)
+- In middle of writing RESEARCH.md
+
+</agent_checkpoint_protocol>
+
 <output_format>
 
 ## RESEARCH.md Structure
