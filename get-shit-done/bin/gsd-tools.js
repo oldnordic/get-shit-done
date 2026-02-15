@@ -123,6 +123,8 @@ const { randomUUID } = require('crypto');
 const { initDatabase, SCHEMA_VERSION } = require('../lib/database');
 const { validateCheckpoint } = require('../lib/validation');
 const tokenCounter = require('../lib/token-counter');
+const checkpointWriter = require('../lib/checkpoint-writer');
+const { generateHandoffSignal, parseHandoffSignal } = require('../lib/handoff-signaler');
 
 // ─── Model Profile Table ─────────────────────────────────────────────────────
 
@@ -4363,6 +4365,70 @@ async function cmdCheckpointSave(cwd, checkpointData, raw) {
   output(result, raw);
 }
 
+/**
+ * Checkpoint write-for-agent command.
+ *
+ * Agent-friendly checkpoint write command that generates agent_id
+ * automatically and calls checkpointWriter.writeCheckpoint() with
+ * v2 schema validation and token counting.
+ *
+ * Usage: node gsd-tools.js checkpoint write-for-agent <agent-type> <data-json>
+ *
+ * Required fields in data-json:
+ *   - work_summary: string
+ *   - pending_tasks: array of strings
+ *   - context_for_resume: object
+ *
+ * Optional fields:
+ *   - decisions_made: array of strings
+ *   - files_modified: array of strings
+ *   - phase: string
+ *   - plan: string
+ *   - checkpoint_id: string (auto-generated if omitted)
+ *   - token_count: number (calculated if omitted)
+ *   - last_error: string (for error checkpoints)
+ *   - failed_step: string (for error checkpoints)
+ *   - retry_count: number (for error checkpoints)
+ *
+ * @param {string} cwd - Current working directory
+ * @param {string} agentType - Agent type (e.g., "gsd-executor")
+ * @param {Object} data - Checkpoint data object
+ * @param {boolean} raw - Output raw JSON
+ * @returns {{checkpoint_id: string, agent_id: string, token_count: number|null, should_handoff: boolean}}
+ */
+async function cmdCheckpointWriteForAgent(cwd, agentType, data, raw) {
+  if (!agentType) {
+    error('agent-type required');
+  }
+
+  if (!data) {
+    error('checkpoint data required as JSON string');
+  }
+
+  // Generate agent_id automatically
+  const agentId = randomUUID();
+
+  // Build checkpoint data with agent_type and agent_id
+  const checkpointData = {
+    ...data,
+    agent_id: data.agent_id || agentId,
+    agent_type: agentType
+  };
+
+  // Write checkpoint using checkpoint-writer module
+  const result = await checkpointWriter.writeCheckpoint(cwd, checkpointData);
+
+  // Return structured result with agent_id
+  const outputData = {
+    checkpoint_id: result.checkpoint_id,
+    agent_id: agentId,
+    token_count: result.token_count,
+    should_handoff: result.should_handoff
+  };
+
+  output(outputData, raw);
+}
+
 function cmdCheckpointLoad(cwd, agentId, raw) {
   if (!agentId) {
     error('--agent <id> required');
@@ -5007,6 +5073,11 @@ async function main() {
         const data = args[2] ? JSON.parse(args[2]) : null;
         if (!data) error('checkpoint data required as JSON string');
         await cmdCheckpointSave(cwd, data, raw);
+      } else if (subcommand === 'write-for-agent') {
+        const agentType = args[2];
+        const data = args[3] ? JSON.parse(args[3]) : null;
+        if (!data) error('checkpoint data required as JSON string');
+        await cmdCheckpointWriteForAgent(cwd, agentType, data, raw);
       } else if (subcommand === 'load') {
         const agentIdx = args.indexOf('--agent');
         if (agentIdx === -1) error('--agent <id> required');
@@ -5031,7 +5102,7 @@ async function main() {
       } else if (subcommand === 'status') {
         await cmdCheckpointStatus(cwd, raw);
       } else {
-        error('Unknown checkpoint subcommand. Available: init, save, load, list, count, status');
+        error('Unknown checkpoint subcommand. Available: init, save, write-for-agent, load, list, count, status');
       }
       break;
     }
