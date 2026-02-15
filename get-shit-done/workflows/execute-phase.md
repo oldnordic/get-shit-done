@@ -135,7 +135,58 @@ Execute each wave in sequence. Within a wave: parallel if `PARALLELIZATION=true`
 
 3. **Wait for all agents in wave to complete.**
 
-4. **Report completion — spot-check claims first:**
+4. **Detect HANDOFF signals from agent responses:**
+
+   After agent tasks complete, check each response for `## HANDOFF` header. This indicates the agent hit token limits and wrote a checkpoint for continuation.
+
+   ```javascript
+   // In orchestrator implementation after Task() returns
+   const { parseHandoffSignal } = require('../../get-shit-done/lib/handoff-signaler');
+
+   function detectHandoff(agentResponse) {
+     if (!agentResponse || typeof agentResponse !== 'string') {
+       return null;
+     }
+
+     // Check for HANDOFF header
+     if (!agentResponse.includes('## HANDOFF')) {
+       return null;
+     }
+
+     // Parse using existing function from handoff-signaler.js
+     const handoff = parseHandoffSignal(agentResponse);
+
+     if (!handoff) {
+       console.error('[orchestrator] HANDOFF signal detected but parsing failed');
+       return null;
+     }
+
+     return handoff;
+   }
+   ```
+
+   **For each agent response:**
+
+   1. Check for `## HANDOFF` header in the response text
+   2. If found, call `parseHandoffSignal()` to extract structured data
+   3. Extract from parsed handoff:
+      - `agentType`: Type of agent that handed off (e.g., "gsd-executor")
+      - `checkpointId`: UUID of checkpoint written to database
+      - `workSummary`: Summary of completed work
+      - `completedTasks`: Table of tasks completed with commits
+      - `currentTask`: Current task that was in progress
+      - `pendingTasks`: List of remaining task descriptions
+      - `contextForResume`: JSON object with resume context
+      - `decisionsMade`: Decisions made during this batch
+      - `filesModified`: Files modified in this batch
+   4. Store handoff data for continuation spawning (see plan 04-02)
+   5. Log errors if parsing fails but continue normal completion flow
+
+   **Important:** Detection happens AFTER agent task completion, not during. The agent's full response is available for parsing.
+
+   **If HANDOFF detected:** Continue to step 5 for spot-checks, then handoff handling will occur (deferred to plan 04-02: continuation agent spawning).
+
+5. **Report completion — spot-check claims first:**
 
    For each SUMMARY.md:
    - Verify first 2 files from `key-files.created` exist on disk
@@ -160,15 +211,15 @@ Execute each wave in sequence. Within a wave: parallel if `PARALLELIZATION=true`
    - Bad: "Wave 2 complete. Proceeding to Wave 3."
    - Good: "Terrain system complete — 3 biome types, height-based texturing, physics collision meshes. Vehicle physics (Wave 3) can now reference ground surfaces."
 
-5. **Handle failures:**
+6. **Handle failures:**
 
    **Known Claude Code bug (classifyHandoffIfNeeded):** If an agent reports "failed" with error containing `classifyHandoffIfNeeded is not defined`, this is a Claude Code runtime bug — not a GSD or agent issue. The error fires in the completion handler AFTER all tool calls finish. In this case: run the same spot-checks as step 4 (SUMMARY.md exists, git commits present, no Self-Check: FAILED). If spot-checks PASS → treat as **successful**. If spot-checks FAIL → treat as real failure below.
 
    For real failures: report which plan failed → ask "Continue?" or "Stop?" → if continue, dependent plans may also fail. If stop, partial completion report.
 
-6. **Execute checkpoint plans between waves** — see `<checkpoint_handling>`.
+7. **Execute checkpoint plans between waves** — see `<checkpoint_handling>`.
 
-7. **Proceed to next wave.**
+8. **Proceed to next wave.**
 </step>
 
 <step name="checkpoint_handling">
