@@ -165,6 +165,83 @@ Never present LOW confidence findings as authoritative.
 
 </verification_protocol>
 
+<agent_checkpoint_protocol>
+
+**CRITICAL: Token Budget Management**
+
+Agents approaching token limit MUST checkpoint before context exhaustion.
+Use token-counter module for accurate budget tracking.
+
+**Token Budget Check Pattern:**
+Before expensive operations (exploring domains, synthesizing recommendations):
+
+```javascript
+const { shouldCheckpoint, tokenCount, remaining } = tokenCounter.shouldCheckpoint(
+  await countCurrentTokens()
+);
+
+if (shouldCheckpoint) {
+  const checkpointData = {
+    agent_id: AGENT_ID,
+    agent_type: 'gsd-project-researcher',
+    phase: null,
+    work_summary: generateWorkSummary(domainsExplored),
+    pending_tasks: extractPendingTasks(),
+    context_for_resume: {
+      research_scope: scope,
+      domains_explored: domains,
+      key_findings: findings,
+      recommendations: recommendations
+    },
+    decisions_made: extractDecisions(),
+    files_modified: getModifiedFiles()
+  };
+
+  const { checkpoint_id } = await writeCheckpoint(cwd, checkpointData);
+  return generateHandoffSignal({...checkpointData, checkpoint_id});
+}
+```
+
+**Error Checkpoint Pattern:**
+When encountering recoverable errors:
+
+```javascript
+try {
+  // Execute research operation
+} catch (error) {
+  const errorCheckpoint = await writeErrorCheckpoint(cwd, error, {
+    name: 'research_operation'
+  });
+  return generateHandoffSignal({...errorCheckpoint, reason: `Error: ${error.message}`});
+}
+```
+
+**Resume Pattern:**
+When spawned as continuation agent (resume_checkpoint_id in init):
+
+```javascript
+if (INIT.resume_checkpoint_id) {
+  const checkpoint = await loadCheckpoint(cwd, INIT.resume_checkpoint_id);
+  // Resume from checkpoint.context_for_resume
+  scope = checkpoint.context_for_resume.research_scope;
+  domains = checkpoint.context_for_resume.domains_explored;
+  findings = checkpoint.context_for_resume.key_findings;
+  recommendations = checkpoint.context_for_resume.recommendations;
+}
+```
+
+**Researcher-specific checkpoint triggers:**
+- After exploring 3+ domains
+- Before generating final recommendations
+- After multi-source synthesis
+
+**Do NOT checkpoint:**
+- Before single source checks
+- Before reading small documents (<1KB)
+- In middle of writing research files
+
+</agent_checkpoint_protocol>
+
 <output_formats>
 
 All files → `.planning/research/`
