@@ -152,6 +152,14 @@ function parseIncludeFlag(args) {
   return new Set(includeValue.split(',').map(s => s.trim()));
 }
 
+function parseResumeCheckpointFlag(args) {
+  const resumeIndex = args.indexOf('--resume-checkpoint');
+  if (resumeIndex === -1) return null;
+  const checkpointId = args[resumeIndex + 1];
+  if (!checkpointId) return null;
+  return checkpointId;
+}
+
 function safeReadFile(filePath) {
   try {
     return fs.readFileSync(filePath, 'utf-8');
@@ -3568,7 +3576,7 @@ function getMilestoneInfo(cwd) {
   }
 }
 
-function cmdInitExecutePhase(cwd, phase, includes, raw) {
+function cmdInitExecutePhase(cwd, phase, includes, raw, resumeCheckpointId) {
   if (!phase) {
     error('phase required for init execute-phase');
   }
@@ -3624,7 +3632,45 @@ function cmdInitExecutePhase(cwd, phase, includes, raw) {
     state_exists: pathExistsInternal(cwd, '.planning/STATE.md'),
     roadmap_exists: pathExistsInternal(cwd, '.planning/ROADMAP.md'),
     config_exists: pathExistsInternal(cwd, '.planning/config.json'),
+
+    // Checkpoint resumption
+    resume_checkpoint_id: resumeCheckpointId || null,
+    checkpoint_data: null,
   };
+
+  // Load checkpoint data if --resume-checkpoint provided
+  if (resumeCheckpointId) {
+    const db = initDatabase(cwd);
+    const stmt = db.prepare(`
+      SELECT * FROM agent_handoffs
+      WHERE checkpoint_id = ?
+    `);
+    const row = stmt.get(resumeCheckpointId);
+    db.close();
+
+    if (row) {
+      result.checkpoint_data = {
+        checkpoint_id: row.checkpoint_id,
+        agent_id: row.agent_id,
+        agent_type: row.agent_type,
+        phase: row.phase,
+        plan: row.plan,
+        checkpointed_at: row.checkpointed_at,
+        work_summary: row.work_summary,
+        pending_tasks: row.pending_tasks ? JSON.parse(row.pending_tasks) : [],
+        context_for_resume: row.context_for_resume ? JSON.parse(row.context_for_resume) : {},
+        decisions_made: row.decisions_made ? JSON.parse(row.decisions_made) : null,
+        files_modified: row.files_modified ? JSON.parse(row.files_modified) : null,
+        token_count: row.token_count,
+        status: row.status,
+        resumed_at: row.resumed_at,
+        resumed_by_agent_id: row.resumed_by_agent_id,
+        last_error: row.last_error,
+        failed_step: row.failed_step,
+        retry_count: row.retry_count
+      };
+    }
+  }
 
   // Include file contents if requested via --include
   if (includes.has('state')) {
@@ -3640,7 +3686,7 @@ function cmdInitExecutePhase(cwd, phase, includes, raw) {
   output(result, raw);
 }
 
-function cmdInitPlanPhase(cwd, phase, includes, raw) {
+function cmdInitPlanPhase(cwd, phase, includes, raw, resumeCheckpointId) {
   if (!phase) {
     error('phase required for init plan-phase');
   }
@@ -3676,7 +3722,45 @@ function cmdInitPlanPhase(cwd, phase, includes, raw) {
     // Environment
     planning_exists: pathExistsInternal(cwd, '.planning'),
     roadmap_exists: pathExistsInternal(cwd, '.planning/ROADMAP.md'),
+
+    // Checkpoint resumption
+    resume_checkpoint_id: resumeCheckpointId || null,
+    checkpoint_data: null,
   };
+
+  // Load checkpoint data if --resume-checkpoint provided
+  if (resumeCheckpointId) {
+    const db = initDatabase(cwd);
+    const stmt = db.prepare(`
+      SELECT * FROM agent_handoffs
+      WHERE checkpoint_id = ?
+    `);
+    const row = stmt.get(resumeCheckpointId);
+    db.close();
+
+    if (row) {
+      result.checkpoint_data = {
+        checkpoint_id: row.checkpoint_id,
+        agent_id: row.agent_id,
+        agent_type: row.agent_type,
+        phase: row.phase,
+        plan: row.plan,
+        checkpointed_at: row.checkpointed_at,
+        work_summary: row.work_summary,
+        pending_tasks: row.pending_tasks ? JSON.parse(row.pending_tasks) : [],
+        context_for_resume: row.context_for_resume ? JSON.parse(row.context_for_resume) : {},
+        decisions_made: row.decisions_made ? JSON.parse(row.decisions_made) : null,
+        files_modified: row.files_modified ? JSON.parse(row.files_modified) : null,
+        token_count: row.token_count,
+        status: row.status,
+        resumed_at: row.resumed_at,
+        resumed_by_agent_id: row.resumed_by_agent_id,
+        last_error: row.last_error,
+        failed_step: row.failed_step,
+        retry_count: row.retry_count
+      };
+    }
+  }
 
   // Include file contents if requested via --include
   if (includes.has('state')) {
@@ -5075,12 +5159,13 @@ async function main() {
     case 'init': {
       const workflow = args[1];
       const includes = parseIncludeFlag(args);
+      const resumeCheckpointId = parseResumeCheckpointFlag(args);
       switch (workflow) {
         case 'execute-phase':
-          cmdInitExecutePhase(cwd, args[2], includes, raw);
+          cmdInitExecutePhase(cwd, args[2], includes, raw, resumeCheckpointId);
           break;
         case 'plan-phase':
-          cmdInitPlanPhase(cwd, args[2], includes, raw);
+          cmdInitPlanPhase(cwd, args[2], includes, raw, resumeCheckpointId);
           break;
         case 'new-project':
           cmdInitNewProject(cwd, raw);
