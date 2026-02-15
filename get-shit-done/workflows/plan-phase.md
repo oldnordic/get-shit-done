@@ -121,6 +121,26 @@ Task(
 
 - **`## RESEARCH COMPLETE`:** Display confirmation, continue to step 6
 - **`## RESEARCH BLOCKED`:** Display blocker, offer: 1) Provide context, 2) Skip research, 3) Abort
+- **`## HANDOFF`:** Researcher hit token limits. Parse handoff signal and spawn continuation (see HANDOFF Detection below).
+
+### HANDOFF Detection: Researcher
+
+After researcher agent completes, check for `## HANDOFF` header:
+
+```javascript
+const { parseHandoffSignal } = require('../../get-shit-done/lib/handoff-signaler');
+
+function detectHandoff(agentResponse) {
+  if (!agentResponse || typeof agentResponse !== 'string') return null;
+  if (!agentResponse.includes('## HANDOFF')) return null;
+  return parseHandoffSignal(agentResponse);
+}
+```
+
+If HANDOFF detected:
+1. Extract: `agentType`, `checkpointId`, `workSummary`, `pendingTasks`, `contextForResume`
+2. Store handoff data for continuation spawning
+3. Spawn fresh researcher agent with checkpoint context (deferred to plan 04-02)
 
 ## 6. Check Existing Plans
 
@@ -211,6 +231,16 @@ Task(
 - **`## PLANNING COMPLETE`:** Display plan count. If `--skip-verify` or `plan_checker_enabled` is false (from init): skip to step 13. Otherwise: step 10.
 - **`## CHECKPOINT REACHED`:** Present to user, get response, spawn continuation (step 12)
 - **`## PLANNING INCONCLUSIVE`:** Show attempts, offer: Add context / Retry / Manual
+- **`## HANDOFF`:** Planner hit token limits. Parse handoff signal and spawn continuation.
+
+### HANDOFF Detection: Planner
+
+After planner agent completes, check for `## HANDOFF` header using `parseHandoffSignal()`.
+
+If HANDOFF detected:
+1. Extract: `agentType`, `checkpointId`, `workSummary`, `pendingTasks`, `contextForResume`
+2. Store handoff data for continuation spawning
+3. Spawn fresh planner agent with checkpoint context (deferred to plan 04-02)
 
 ## 10. Spawn gsd-plan-checker Agent
 
@@ -310,6 +340,15 @@ Task(
 ```
 
 After planner returns -> spawn checker again (step 10), increment iteration_count.
+
+### HANDOFF Detection: Revision Planner
+
+After revision planner completes, check for `## HANDOFF` header using `parseHandoffSignal()`.
+
+If HANDOFF detected:
+1. Extract: `agentType`, `checkpointId`, `workSummary`, `pendingTasks`, `contextForResume`
+2. Store handoff data with iteration count
+3. Spawn fresh revision planner with checkpoint context (deferred to plan 04-02)
 
 **If iteration_count >= 3:**
 
