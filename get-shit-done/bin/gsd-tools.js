@@ -119,6 +119,9 @@
 const fs = require('fs');
 const path = require('path');
 const { execSync } = require('child_process');
+const { randomUUID } = require('crypto');
+const { initDatabase, SCHEMA_VERSION } = require('../lib/database');
+const { validateCheckpoint } = require('../lib/validation');
 
 // ─── Model Profile Table ─────────────────────────────────────────────────────
 
@@ -4209,6 +4212,183 @@ function cmdInitProgress(cwd, includes, raw) {
   output(result, raw);
 }
 
+// ─── Checkpoint Commands ────────────────────────────────────────────────────────
+
+function cmdCheckpointInit(cwd, raw) {
+  const db = initDatabase(cwd);
+  const dbPath = path.join(cwd, '.planning', 'agents.db');
+
+  const result = {
+    database: dbPath,
+    schema_version: SCHEMA_VERSION,
+    created: true
+  };
+
+  db.close();
+  output(result, raw);
+}
+
+function cmdCheckpointSave(cwd, checkpointData, raw) {
+  // Parse checkpointData as JSON if it's a string
+  const data = typeof checkpointData === 'string'
+    ? JSON.parse(checkpointData)
+    : checkpointData;
+
+  // Validate checkpoint data
+  validateCheckpoint(data);
+
+  // Generate checkpoint_id if not provided
+  const checkpointId = data.checkpoint_id || randomUUID();
+  const checkpointedAt = data.checkpointed_at || new Date().toISOString();
+
+  const db = initDatabase(cwd);
+
+  // Transactional insert for checkpoint and session update
+  const saveCheckpoint = db.transaction((checkpoint) => {
+    // Insert into agent_handoffs
+    const insertHandoff = db.prepare(`
+      INSERT INTO agent_handoffs (
+        checkpoint_id, agent_id, agent_type, phase, plan,
+        checkpointed_at, work_summary, pending_tasks, context_for_resume,
+        decisions_made, files_modified, token_count, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    insertHandoff.run(
+      checkpointId,
+      checkpoint.agent_id,
+      checkpoint.agent_type,
+      checkpoint.phase || null,
+      checkpoint.plan || null,
+      checkpointedAt,
+      checkpoint.work_summary,
+      JSON.stringify(checkpoint.pending_tasks),
+      JSON.stringify(checkpoint.context_for_resume),
+      checkpoint.decisions_made ? JSON.stringify(checkpoint.decisions_made) : null,
+      checkpoint.files_modified ? JSON.stringify(checkpoint.files_modified) : null,
+      checkpoint.token_count || null,
+      'active'
+    );
+
+    // Upsert into agent_sessions
+    const upsertSession = db.prepare(`
+      INSERT INTO agent_sessions (
+        agent_id, agent_type, parent_agent_id, phase, plan, status,
+        created_at, updated_at, first_checkpoint_id, last_checkpoint_id,
+        checkpoint_count, total_tokens_used
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(agent_id) DO UPDATE SET
+        updated_at = excluded.updated_at,
+        last_checkpoint_id = excluded.last_checkpoint_id,
+        checkpoint_count = agent_sessions.checkpoint_count + 1,
+        total_tokens_used = agent_sessions.total_tokens_used + COALESCE(excluded.total_tokens_used, 0)
+    `);
+
+    const now = new Date().toISOString();
+
+    upsertSession.run(
+      checkpoint.agent_id,
+      checkpoint.agent_type,
+      null, // parent_agent_id
+      checkpoint.phase || null,
+      checkpoint.plan || null,
+      'active',
+      now, // created_at
+      now, // updated_at
+      checkpointId, // first_checkpoint_id
+      checkpointId, // last_checkpoint_id
+      1, // checkpoint_count (will be incremented on conflict)
+      checkpoint.token_count || 0
+    );
+
+    return checkpointId;
+  });
+
+  const savedId = saveCheckpoint(data);
+  db.close();
+
+  const result = {
+    checkpoint_id: savedId,
+    saved: true
+  };
+
+  output(result, raw);
+}
+
+function cmdCheckpointLoad(cwd, agentId, raw) {
+  if (!agentId) {
+    error('--agent <id> required');
+  }
+
+  const db = initDatabase(cwd);
+
+  const stmt = db.prepare(`
+    SELECT * FROM agent_handoffs
+    WHERE agent_id = ?
+    ORDER BY checkpointed_at DESC
+    LIMIT 1
+  `);
+
+  const row = stmt.get(agentId);
+  db.close();
+
+  if (!row) {
+    output(null, raw, '');
+    return;
+  }
+
+  // Parse JSON fields
+  const result = {
+    checkpoint_id: row.checkpoint_id,
+    agent_id: row.agent_id,
+    agent_type: row.agent_type,
+    phase: row.phase,
+    plan: row.plan,
+    checkpointed_at: row.checkpointed_at,
+    work_summary: row.work_summary,
+    pending_tasks: JSON.parse(row.pending_tasks),
+    context_for_resume: JSON.parse(row.context_for_resume),
+    decisions_made: row.decisions_made ? JSON.parse(row.decisions_made) : null,
+    files_modified: row.files_modified ? JSON.parse(row.files_modified) : null,
+    token_count: row.token_count,
+    status: row.status,
+    resumed_at: row.resumed_at,
+    resumed_by_agent_id: row.resumed_by_agent_id
+  };
+
+  output(result, raw);
+}
+
+function cmdCheckpointList(cwd, filters, raw) {
+  const db = initDatabase(cwd);
+
+  let sql = 'SELECT checkpoint_id, agent_id, agent_type, phase, plan, checkpointed_at, work_summary, status, token_count FROM agent_handoffs WHERE 1=1';
+  const params = [];
+
+  if (filters.agent_id) {
+    sql += ' AND agent_id = ?';
+    params.push(filters.agent_id);
+  }
+
+  if (filters.status) {
+    sql += ' AND status = ?';
+    params.push(filters.status);
+  }
+
+  sql += ' ORDER BY checkpointed_at DESC';
+
+  if (filters.limit) {
+    sql += ' LIMIT ?';
+    params.push(filters.limit);
+  }
+
+  const stmt = db.prepare(sql);
+  const rows = stmt.all(...params);
+  db.close();
+
+  output(rows, raw);
+}
+
 // ─── CLI Router ───────────────────────────────────────────────────────────────
 
 async function main() {
@@ -4221,7 +4401,7 @@ async function main() {
   const cwd = process.cwd();
 
   if (!command) {
-    error('Usage: gsd-tools <command> [args] [--raw]\nCommands: state, resolve-model, find-phase, commit, verify-summary, verify, frontmatter, template, generate-slug, current-timestamp, list-todos, verify-path-exists, config-ensure-section, init');
+    error('Usage: gsd-tools <command> [args] [--raw]\nCommands: state, checkpoint, resolve-model, find-phase, commit, verify-summary, verify, frontmatter, template, generate-slug, current-timestamp, list-todos, verify-path-exists, config-ensure-section, init');
   }
 
   switch (command) {
@@ -4575,6 +4755,33 @@ async function main() {
       const fieldsIndex = args.indexOf('--fields');
       const fields = fieldsIndex !== -1 ? args[fieldsIndex + 1].split(',') : null;
       cmdSummaryExtract(cwd, summaryPath, fields, raw);
+      break;
+    }
+
+    case 'checkpoint': {
+      const subcommand = args[1];
+      if (subcommand === 'init') {
+        cmdCheckpointInit(cwd, raw);
+      } else if (subcommand === 'save') {
+        const data = args[2] ? JSON.parse(args[2]) : null;
+        if (!data) error('checkpoint data required as JSON string');
+        cmdCheckpointSave(cwd, data, raw);
+      } else if (subcommand === 'load') {
+        const agentIdx = args.indexOf('--agent');
+        if (agentIdx === -1) error('--agent <id> required');
+        cmdCheckpointLoad(cwd, args[agentIdx + 1], raw);
+      } else if (subcommand === 'list') {
+        const filters = {};
+        const agentIdx = args.indexOf('--agent');
+        const statusIdx = args.indexOf('--status');
+        const limitIdx = args.indexOf('--limit');
+        if (agentIdx !== -1) filters.agent_id = args[agentIdx + 1];
+        if (statusIdx !== -1) filters.status = args[statusIdx + 1];
+        if (limitIdx !== -1) filters.limit = parseInt(args[limitIdx + 1], 10);
+        cmdCheckpointList(cwd, filters, raw);
+      } else {
+        error('Unknown checkpoint subcommand. Available: init, save, load, list');
+      }
       break;
     }
 
