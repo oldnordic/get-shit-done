@@ -139,8 +139,9 @@ async function writeCheckpoint(cwd, checkpointData) {
         INSERT INTO agent_handoffs (
           checkpoint_id, agent_id, agent_type, phase, plan,
           checkpointed_at, work_summary, pending_tasks, context_for_resume,
-          decisions_made, files_modified, token_count, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          decisions_made, files_modified, token_count, status,
+          last_error, failed_step, retry_count
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
 
       insertHandoff.run(
@@ -156,7 +157,10 @@ async function writeCheckpoint(cwd, checkpointData) {
         checkpoint.decisions_made ? JSON.stringify(checkpoint.decisions_made) : null,
         checkpoint.files_modified ? JSON.stringify(checkpoint.files_modified) : null,
         tokenCount,
-        'active'
+        'active',
+        checkpoint.last_error || null,
+        checkpoint.failed_step || null,
+        checkpoint.retry_count || null
       );
 
       // Upsert into agent_sessions

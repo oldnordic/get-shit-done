@@ -4467,7 +4467,11 @@ function cmdCheckpointLoad(cwd, agentId, raw) {
     token_count: row.token_count,
     status: row.status,
     resumed_at: row.resumed_at,
-    resumed_by_agent_id: row.resumed_by_agent_id
+    resumed_by_agent_id: row.resumed_by_agent_id,
+    // Error context fields (v2 schema)
+    last_error: row.last_error,
+    failed_step: row.failed_step,
+    retry_count: row.retry_count
   };
 
   output(result, raw);
