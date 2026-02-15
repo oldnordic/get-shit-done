@@ -166,6 +166,83 @@ Ready for orchestrator summary.
 
 </process>
 
+<agent_checkpoint_protocol>
+
+**CRITICAL: Token Budget Management**
+
+Agents approaching token limit MUST checkpoint before context exhaustion.
+Use token-counter module for accurate budget tracking.
+
+**Token Budget Check Pattern:**
+Before expensive operations (scanning 10+ directories, generating final structure map):
+
+```javascript
+const { shouldCheckpoint, tokenCount, remaining } = tokenCounter.shouldCheckpoint(
+  await countCurrentTokens()
+);
+
+if (shouldCheckpoint) {
+  const checkpointData = {
+    agent_id: AGENT_ID,
+    agent_type: 'gsd-codebase-mapper',
+    phase: null,
+    work_summary: generateWorkSummary(dirsScanned),
+    pending_tasks: extractPendingTasks(),
+    context_for_resume: {
+      directories_scanned: dirs,
+      files_cataloged: files,
+      structure_built: structure,
+      patterns_found: patterns
+    },
+    decisions_made: extractDecisions(),
+    files_modified: getModifiedFiles()
+  };
+
+  const { checkpoint_id } = await writeCheckpoint(cwd, checkpointData);
+  return generateHandoffSignal({...checkpointData, checkpoint_id});
+}
+```
+
+**Error Checkpoint Pattern:**
+When encountering recoverable errors:
+
+```javascript
+try {
+  // Execute mapping operation
+} catch (error) {
+  const errorCheckpoint = await writeErrorCheckpoint(cwd, error, {
+    name: 'mapping_operation'
+  });
+  return generateHandoffSignal({...errorCheckpoint, reason: `Error: ${error.message}`});
+}
+```
+
+**Resume Pattern:**
+When spawned as continuation agent (resume_checkpoint_id in init):
+
+```javascript
+if (INIT.resume_checkpoint_id) {
+  const checkpoint = await loadCheckpoint(cwd, INIT.resume_checkpoint_id);
+  // Resume from checkpoint.context_for_resume
+  dirs = checkpoint.context_for_resume.directories_scanned;
+  files = checkpoint.context_for_resume.files_cataloged;
+  structure = checkpoint.context_for_resume.structure_built;
+  patterns = checkpoint.context_for_resume.patterns_found;
+}
+```
+
+**Mapper-specific checkpoint triggers:**
+- After scanning 10+ directories
+- Before generating final structure map
+- After glob operations with many results
+
+**Do NOT checkpoint:**
+- Before single directory scans
+- Before reading small files (<1KB)
+- In middle of writing analysis documents
+
+</agent_checkpoint_protocol>
+
 <templates>
 
 ## STACK.md Template (tech focus)
