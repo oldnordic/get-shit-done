@@ -5,7 +5,7 @@ Create executable phase prompts (PLAN.md files) for a roadmap phase with integra
 <required_reading>
 Read all files referenced by the invoking prompt's execution_context before starting.
 
-@~/.claude/get-shit-done/references/ui-brand.md
+@/home/feanor/.claude/get-shit-done/references/ui-brand.md
 </required_reading>
 
 <process>
@@ -15,7 +15,7 @@ Read all files referenced by the invoking prompt's execution_context before star
 Load all context in one call (include file contents to avoid redundant reads):
 
 ```bash
-INIT=$(node ~/.claude/get-shit-done/bin/gsd-tools.js init plan-phase "$PHASE" --include state,roadmap,requirements,context,research,verification,uat)
+INIT=$(node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js init plan-phase "$PHASE" --include state,roadmap,requirements,context,research,verification,uat)
 ```
 
 Parse JSON for: `researcher_model`, `planner_model`, `checker_model`, `research_enabled`, `plan_checker_enabled`, `commit_docs`, `phase_found`, `phase_dir`, `phase_number`, `phase_name`, `phase_slug`, `padded_phase`, `has_research`, `has_context`, `has_plans`, `plan_count`, `planning_exists`, `roadmap_exists`.
@@ -40,7 +40,7 @@ mkdir -p ".planning/phases/${padded_phase}-${phase_slug}"
 ## 3. Validate Phase
 
 ```bash
-PHASE_INFO=$(node ~/.claude/get-shit-done/bin/gsd-tools.js roadmap get-phase "${PHASE}")
+PHASE_INFO=$(node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js roadmap get-phase "${PHASE}")
 ```
 
 **If `found` is false:** Error with available phases. **If `found` is true:** Extract `phase_number`, `phase_name`, `goal` from JSON.
@@ -73,10 +73,10 @@ Display banner:
 ### Spawn gsd-phase-researcher
 
 ```bash
-PHASE_DESC=$(node ~/.claude/get-shit-done/bin/gsd-tools.js roadmap get-phase "${PHASE}" | jq -r '.section')
+PHASE_DESC=$(node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js roadmap get-phase "${PHASE}" | jq -r '.section')
 # Use requirements_content from INIT (already loaded via --include requirements)
 REQUIREMENTS=$(echo "$INIT" | jq -r '.requirements_content // empty' | grep -A100 "## Requirements" | head -50)
-STATE_SNAP=$(node ~/.claude/get-shit-done/bin/gsd-tools.js state-snapshot)
+STATE_SNAP=$(node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js state-snapshot)
 # Extract decisions from state-snapshot JSON: jq '.decisions[] | "\(.phase): \(.summary) - \(.rationale)"'
 ```
 
@@ -110,37 +110,52 @@ Write to: {phase_dir}/{phase}-RESEARCH.md
 
 ```
 Task(
-  prompt="First, read ~/.claude/agents/gsd-phase-researcher.md for your role and instructions.\n\n" + research_prompt,
+  prompt="First, read /home/feanor/.claude/agents/gsd-phase-researcher.md for your role and instructions.\n\n" + research_prompt,
   subagent_type="general-purpose",
   model="{researcher_model}",
   description="Research Phase {phase}"
 )
 ```
 
+### Detect HANDOFF from Researcher
+
+After the researcher agent completes, check the response for `## HANDOFF` header:
+
+```javascript
+// In orchestrator implementation after Task() returns
+const { parseHandoffSignal } = require('../get-shit-done/lib/handoff-signaler');
+
+function detectHandoff(agentResponse) {
+  if (!agentResponse || typeof agentResponse !== 'string') {
+    return null;
+  }
+
+  // Check for HANDOFF header
+  if (!agentResponse.includes('## HANDOFF')) {
+    return null;
+  }
+
+  // Parse using existing function from handoff-signaler.js
+  const handoff = parseHandoffSignal(agentResponse);
+
+  if (!handoff) {
+    console.error('[orchestrator] HANDOFF signal detected but parsing failed');
+    return null;
+  }
+
+  return handoff;
+}
+```
+
+**If HANDOFF detected from researcher:**
+1. Parse handoff data: agentType, checkpointId, workSummary, pendingTasks, contextForResume
+2. Store for continuation spawning
+3. Continue to step 6 (check existing plans) — continuation will be spawned after research completes
+
 ### Handle Researcher Return
 
 - **`## RESEARCH COMPLETE`:** Display confirmation, continue to step 6
 - **`## RESEARCH BLOCKED`:** Display blocker, offer: 1) Provide context, 2) Skip research, 3) Abort
-- **`## HANDOFF`:** Researcher hit token limits. Parse handoff signal and spawn continuation (see HANDOFF Detection below).
-
-### HANDOFF Detection: Researcher
-
-After researcher agent completes, check for `## HANDOFF` header:
-
-```javascript
-const { parseHandoffSignal } = require('../../get-shit-done/lib/handoff-signaler');
-
-function detectHandoff(agentResponse) {
-  if (!agentResponse || typeof agentResponse !== 'string') return null;
-  if (!agentResponse.includes('## HANDOFF')) return null;
-  return parseHandoffSignal(agentResponse);
-}
-```
-
-If HANDOFF detected:
-1. Extract: `agentType`, `checkpointId`, `workSummary`, `pendingTasks`, `contextForResume`
-2. Store handoff data for continuation spawning
-3. Spawn fresh researcher agent with checkpoint context (deferred to plan 04-02)
 
 ## 6. Check Existing Plans
 
@@ -219,28 +234,27 @@ Output consumed by /gsd:execute-phase. Plans need:
 
 ```
 Task(
-  prompt="First, read ~/.claude/agents/gsd-planner.md for your role and instructions.\n\n" + filled_prompt,
+  prompt="First, read /home/feanor/.claude/agents/gsd-planner.md for your role and instructions.\n\n" + filled_prompt,
   subagent_type="general-purpose",
   model="{planner_model}",
   description="Plan Phase {phase}"
 )
 ```
 
+### Detect HANDOFF from Planner
+
+After the planner agent completes, check the response for `## HANDOFF` header using the same `detectHandoff()` function as the researcher.
+
+**If HANDOFF detected from planner:**
+1. Parse handoff data
+2. Store for continuation spawning
+3. Continue to step 9 (handle planner return) — continuation will be spawned after planning completes
+
 ## 9. Handle Planner Return
 
 - **`## PLANNING COMPLETE`:** Display plan count. If `--skip-verify` or `plan_checker_enabled` is false (from init): skip to step 13. Otherwise: step 10.
 - **`## CHECKPOINT REACHED`:** Present to user, get response, spawn continuation (step 12)
 - **`## PLANNING INCONCLUSIVE`:** Show attempts, offer: Add context / Retry / Manual
-- **`## HANDOFF`:** Planner hit token limits. Parse handoff signal and spawn continuation.
-
-### HANDOFF Detection: Planner
-
-After planner agent completes, check for `## HANDOFF` header using `parseHandoffSignal()`.
-
-If HANDOFF detected:
-1. Extract: `agentType`, `checkpointId`, `workSummary`, `pendingTasks`, `contextForResume`
-2. Store handoff data for continuation spawning
-3. Spawn fresh planner agent with checkpoint context (deferred to plan 04-02)
 
 ## 10. Spawn gsd-plan-checker Agent
 
@@ -332,23 +346,23 @@ Return what changed.
 
 ```
 Task(
-  prompt="First, read ~/.claude/agents/gsd-planner.md for your role and instructions.\n\n" + revision_prompt,
+  prompt="First, read /home/feanor/.claude/agents/gsd-planner.md for your role and instructions.\n\n" + revision_prompt,
   subagent_type="general-purpose",
   model="{planner_model}",
   description="Revise Phase {phase} plans"
 )
 ```
 
+### Detect HANDOFF from Revision Planner
+
+After the revision planner agent completes, check the response for `## HANDOFF` header.
+
+**If HANDOFF detected from revision planner:**
+1. Parse handoff data
+2. Store for continuation spawning
+3. Continue to spawn checker or handle max iterations — continuation will be spawned accordingly
+
 After planner returns -> spawn checker again (step 10), increment iteration_count.
-
-### HANDOFF Detection: Revision Planner
-
-After revision planner completes, check for `## HANDOFF` header using `parseHandoffSignal()`.
-
-If HANDOFF detected:
-1. Extract: `agentType`, `checkpointId`, `workSummary`, `pendingTasks`, `contextForResume`
-2. Store handoff data with iteration count
-3. Spawn fresh revision planner with checkpoint context (deferred to plan 04-02)
 
 **If iteration_count >= 3:**
 
@@ -361,6 +375,82 @@ Offer: 1) Force proceed, 2) Provide guidance and retry, 3) Abandon
 Route to `<offer_next>`.
 
 </process>
+
+<step name="handoff_loop">
+**HANDOFF Loop for Continuation Agents**
+
+When an agent (researcher, planner, revision planner, or checker) returns a HANDOFF signal:
+
+1. **Parse HANDOFF signal** using `detectHandoff()` function:
+   - Extract agentType, checkpointId, workSummary, pendingTasks, contextForResume
+   - Store for continuation spawning
+
+2. **Spawn continuation agent** of the same type:
+
+   ```bash
+   # Load checkpoint context via init
+   INIT=$(node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js init plan-phase "${PHASE}" --resume-checkpoint "${checkpointId}" --include state,roadmap,requirements,research,context)
+   ```
+
+   Parse JSON for: `checkpoint_data` with all resume fields.
+
+3. **Generate continuation prompt**:
+
+   ```markdown
+   <continuation_context>
+   You are resuming work from a previous {agentType} that hit token limits.
+
+   **Checkpoint ID:** {checkpointId}
+   **Reason:** {reason}
+
+   ### Work Summary
+   {workSummary}
+
+   ### Pending Tasks
+   {pendingTasks}
+
+   ### Context for Resume
+   ```json
+   {contextForResume}
+   ```
+
+   ### Decisions Made
+   {decisionsMade}
+   </continuation_context>
+
+   <resume_instructions>
+   1. Continue from exact state (no repeats)
+   2. Complete pending tasks from checkpoint
+   3. Check token budget before expensive operations
+   4. Write another checkpoint if approaching limit again
+   </resume_instructions>
+
+   <objective>
+   Continue the planning work from your checkpoint. Complete the research/planning/checking phase.
+   </objective>
+   ```
+
+4. **Spawn continuation agent**:
+
+   ```
+   Task(
+     subagent_type="{same agent type as original}",
+     model="{same model from checkpoint or config}",
+     prompt=continuation_prompt
+   )
+   ```
+
+5. **Track generation count**: Max 3 generations for planning agents. If exceeded, stop and require user intervention.
+
+**Agent-specific continuation patterns:**
+
+- **gsd-phase-researcher** → continuation researcher with same research prompt
+- **gsd-planner** → continuation planner with planning context
+- **gsd-plan-checker** → continuation checker with verification context
+- **revision planner** → continuation revision planner with issue context
+
+All continuation agents use the same model profile as the original agent.
+</step>
 
 <offer_next>
 Output this markdown directly (not as a code block):

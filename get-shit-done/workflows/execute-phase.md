@@ -8,6 +8,7 @@ Orchestrator coordinates, not executes. Each subagent loads the full execute-pla
 
 <required_reading>
 Read STATE.md before any operation to load project context.
+@/home/feanor/.claude/get-shit-done/references/code-graph-workflow.md
 </required_reading>
 
 <process>
@@ -16,7 +17,7 @@ Read STATE.md before any operation to load project context.
 Load all context in one call:
 
 ```bash
-INIT=$(node ~/.claude/get-shit-done/bin/gsd-tools.js init execute-phase "${PHASE_ARG}")
+INIT=$(node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js init execute-phase "${PHASE_ARG}")
 ```
 
 Parse JSON for: `executor_model`, `verifier_model`, `commit_docs`, `parallelization`, `branching_strategy`, `branch_name`, `phase_found`, `phase_dir`, `phase_number`, `phase_name`, `phase_slug`, `plans`, `incomplete_plans`, `plan_count`, `incomplete_count`, `state_exists`, `roadmap_exists`.
@@ -51,7 +52,7 @@ Report: "Found {plan_count} plans in {phase_dir} ({incomplete_count} incomplete)
 Load plan inventory with wave grouping in one call:
 
 ```bash
-PLAN_INDEX=$(node ~/.claude/get-shit-done/bin/gsd-tools.js phase-plan-index "${PHASE_NUMBER}")
+PLAN_INDEX=$(node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js phase-plan-index "${PHASE_NUMBER}")
 ```
 
 Parse JSON for: `phase`, `plans[]` (each with `id`, `wave`, `autonomous`, `objective`, `files_modified`, `task_count`, `has_summary`), `waves` (map of wave number → plan IDs), `incomplete`, `has_checkpoints`.
@@ -110,10 +111,10 @@ Execute each wave in sequence. Within a wave: parallel if `PARALLELIZATION=true`
        </objective>
 
        <execution_context>
-       @~/.claude/get-shit-done/workflows/execute-plan.md
-       @~/.claude/get-shit-done/templates/summary.md
-       @~/.claude/get-shit-done/references/checkpoints.md
-       @~/.claude/get-shit-done/references/tdd.md
+       @/home/feanor/.claude/get-shit-done/workflows/execute-plan.md
+       @/home/feanor/.claude/get-shit-done/templates/summary.md
+       @/home/feanor/.claude/get-shit-done/references/checkpoints.md
+       @/home/feanor/.claude/get-shit-done/references/tdd.md
        </execution_context>
 
        <files_to_read>
@@ -141,7 +142,7 @@ Execute each wave in sequence. Within a wave: parallel if `PARALLELIZATION=true`
 
    ```javascript
    // In orchestrator implementation after Task() returns
-   const { parseHandoffSignal } = require('../../get-shit-done/lib/handoff-signaler');
+   const { parseHandoffSignal } = require('../get-shit-done/lib/handoff-signaler');
 
    function detectHandoff(agentResponse) {
      if (!agentResponse || typeof agentResponse !== 'string') {
@@ -184,73 +185,7 @@ Execute each wave in sequence. Within a wave: parallel if `PARALLELIZATION=true`
 
    **Important:** Detection happens AFTER agent task completion, not during. The agent's full response is available for parsing.
 
-   **If HANDOFF detected:** Proceed to step 4.5 to spawn continuation agent.
-
-4.5. **Spawn continuation agent:**
-
-   When HANDOFF is detected, spawn a fresh agent of the same type with checkpoint context loaded via `--resume-checkpoint` flag.
-
-   **Flow:**
-
-   1. Parse handoff data from detected HANDOFF signal (already done in step 4)
-   2. Call init with `--resume-checkpoint` flag to load checkpoint data
-   3. Generate continuation prompt with checkpoint context
-   4. Spawn fresh agent of same type with continuation prompt
-   5. Return from wave execution (don't continue to step 5)
-
-   **Load checkpoint data:**
-
-   ```bash
-   INIT=$(node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js init execute-phase "${PHASE}" --resume-checkpoint "${CHECKPOINT_ID}")
-   ```
-
-   Extract from INIT JSON:
-   - `checkpoint_data`: Full checkpoint object with all fields
-   - `resume_checkpoint_id`: Checkpoint ID for reference
-
-   **Continuation prompt template:**
-
-   ```markdown
-   <continuation_context>
-   You are resuming work from previous {agentType} that hit token limits.
-
-   **Checkpoint ID:** {checkpointId}
-   **Reason:** {reason}
-
-   ### Work Summary
-   {workSummary}
-
-   ### Pending Tasks
-   {pendingTasks}
-
-   ### Context for Resume
-   ```json
-   {contextForResume}
-   ```
-   </continuation_context>
-
-   <resume_instructions>
-   1. Load checkpoint from database
-   2. Continue from exact state (no repeats)
-   3. Check token budget again before next expensive operation
-   </resume_instructions>
-
-   <objective>
-   Continue the work from your checkpoint. Complete pending tasks. Create SUMMARY.md when done.
-   </objective>
-   ```
-
-   **Spawn continuation agent:**
-
-   ```javascript
-   Task(
-     subagent_type=handoff.agentType,
-     model=resolveModelInternal(cwd, handoff.agentType),
-     prompt=continuation_prompt
-   )
-   ```
-
-   **After spawning:** Return from wave execution. The continuation agent will complete the plan and write SUMMARY.md.
+   **If HANDOFF detected:** Continue to step 5 for spot-checks, then handoff handling will occur (deferred to plan 04-02: continuation agent spawning).
 
 5. **Report completion — spot-check claims first:**
 
@@ -279,7 +214,7 @@ Execute each wave in sequence. Within a wave: parallel if `PARALLELIZATION=true`
 
 6. **Handle failures:**
 
-   **Known Claude Code bug (classifyHandoffIfNeeded):** If an agent reports "failed" with error containing `classifyHandoffIfNeeded is not defined`, this is a Claude Code runtime bug — not a GSD or agent issue. The error fires in the completion handler AFTER all tool calls finish. In this case: run the same spot-checks as step 5 (SUMMARY.md exists, git commits present, no Self-Check: FAILED). If spot-checks PASS → treat as **successful**. If spot-checks FAIL → treat as real failure below.
+   **Known Claude Code bug (classifyHandoffIfNeeded):** If an agent reports "failed" with error containing `classifyHandoffIfNeeded is not defined`, this is a Claude Code runtime bug — not a GSD or agent issue. The error fires in the completion handler AFTER all tool calls finish. In this case: run the same spot-checks as step 4 (SUMMARY.md exists, git commits present, no Self-Check: FAILED). If spot-checks PASS → treat as **successful**. If spot-checks FAIL → treat as real failure below.
 
    For real failures: report which plan failed → ask "Continue?" or "Stop?" → if continue, dependent plans may also fail. If stop, partial completion report.
 
@@ -318,6 +253,96 @@ Plans with `autonomous: false` require user interaction.
 **Why fresh agent, not resume:** Resume relies on internal serialization that breaks with parallel tool calls. Fresh agents with explicit state are more reliable.
 
 **Checkpoints in parallel waves:** Agent pauses and returns while other parallel agents may complete. Present checkpoint, spawn continuation, wait for all before next wave.
+</step>
+
+<step name="batch_checkpoint_handling">
+**Context-aware batch checkpoints:** When an agent self-monitors and reaches ~50% context:
+
+**Detection:** Agent returns with checkpoint message:
+```
+📋 Batch Checkpoint: {plan} - tasks {completed} done, next is {current}
+
+Completed tasks: {task_list}
+Commits: {commit_hashes}
+
+Next agent should resume from task {current}
+```
+
+**Handling:**
+
+1. **Acknowledge batch completion:**
+   ```
+   ---
+   ## Batch Handoff: {plan}
+
+   Completed {N} tasks in this batch:
+   - Task 1: {description}
+   - Task 2: {description}
+   ...
+
+   Checkpoint created. Spawning fresh agent to continue from task {current}.
+   ---
+   ```
+
+2. **List existing checkpoints** (for debugging):
+   ```bash
+   node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js checkpoint list --phase "{phase_number}"
+   ```
+
+3. **Spawn continuation agent** with checkpoint context:
+   ```
+   Task(
+     subagent_type="gsd-executor",
+     model="{executor_model}",
+     prompt="
+       <objective>
+       Resume execution of {plan_number} from task {current_task}.
+       Previous batch completed {completed_count} tasks.
+       </objective>
+
+       <execution_context>
+       @/home/feanor/.claude/get-shit-done/workflows/execute-plan.md
+       </execution_context>
+
+       <checkpoint_data>
+       Load checkpoint: node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js checkpoint load --plan \"{plan_path}\"
+       </checkpoint_data>
+
+       <files_to_read>
+       - Plan: {phase_dir}/{plan_file}
+       - State: .planning/STATE.md
+       - Config: .planning/config.json (if exists)
+       </files_to_read>
+
+       <resume_instructions>
+       1. Load checkpoint data (completed_tasks, current_task, commits)
+       2. Skip tasks in completed_tasks list
+       3. Start execution from current_task
+       4. Track NEW commits separately from checkpoint commits
+       5. Apply same context batching rules (~50% threshold)
+       </resume_instructions>
+
+       <success_criteria>
+       - [ ] Resume from checkpoint and continue execution
+       - [ ] Complete remaining tasks or hit next 50% threshold
+       - [ ] If threshold hit, create new checkpoint
+       - [ ] If all tasks done, create SUMMARY.md
+       </success_criteria>
+     "
+   )
+   ```
+
+4. **After all batches complete** (SUMMARY.md exists):
+   ```bash
+   # Clear checkpoint (archives to .checkpoints/archive/)
+   node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js checkpoint clear \
+       --plan "{plan_path}"
+   ```
+
+**Benefits:**
+- Each agent works with fresh context
+- No context degradation across long-running plans
+- Checkpoints enable clean recovery from interruption
 </step>
 
 <step name="aggregate_results">
@@ -407,7 +432,7 @@ Gap closure cycle: `/gsd:plan-phase {X} --gaps` reads VERIFICATION.md → create
 Mark phase complete in ROADMAP.md (date, status).
 
 ```bash
-node ~/.claude/get-shit-done/bin/gsd-tools.js commit "docs(phase-{X}): complete phase execution" --files .planning/ROADMAP.md .planning/STATE.md .planning/phases/{phase_dir}/*-VERIFICATION.md .planning/REQUIREMENTS.md
+node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js commit "docs(phase-{X}): complete phase execution" --files .planning/ROADMAP.md .planning/STATE.md .planning/phases/{phase_dir}/*-VERIFICATION.md .planning/REQUIREMENTS.md
 ```
 </step>
 
@@ -438,7 +463,10 @@ All {N} phases executed.
 
 <context_efficiency>
 Orchestrator: ~10-15% context. Subagents: fresh 200k each. No polling (Task blocks). No context bleed.
-</context_efficiency>
+
+**Context Batching:** Long-running plans use checkpoint system at ~50% context. Each batch spawns fresh agent with checkpoint data. Total tokens used is lower than single agent running to 100% context.
+
+**Handoff Loop Token Management:** When agents hit ~50% context, they write checkpoint and return HANDOFF signal. Orchestrator parses signal, spawns fresh continuation agent with checkpoint context via --resume-checkpoint flag. Each handoff generation gets fresh 200K context. Max 5 generations prevents infinite loops.
 
 <failure_handling>
 - **classifyHandoffIfNeeded false failure:** Agent reports "failed" but error is `classifyHandoffIfNeeded is not defined` → Claude Code bug, not GSD. Spot-check (SUMMARY exists, commits present) → if pass, treat as success
@@ -453,3 +481,122 @@ Re-run `/gsd:execute-phase {phase}` → discover_plans finds completed SUMMARYs 
 
 STATE.md tracks: last completed plan, current wave, pending checkpoints.
 </resumption>
+
+<step name="handoff_loop">
+**HANDOFF Loop for Continuation Agents**
+
+When an executor agent returns a HANDOFF signal:
+
+1. **Parse HANDOFF signal** using `detectHandoff()` function:
+   ```javascript
+   const { parseHandoffSignal } = require('../get-shit-done/lib/handoff-signaler');
+
+   function detectHandoff(agentResponse) {
+     if (!agentResponse || typeof agentResponse !== 'string') {
+       return null;
+     }
+     if (!agentResponse.includes('## HANDOFF')) {
+       return null;
+     }
+     const handoff = parseHandoffSignal(agentResponse);
+     if (!handoff) {
+       console.error('[orchestrator] HANDOFF signal detected but parsing failed');
+       return null;
+     }
+     return handoff;
+   }
+   ```
+
+2. **Load checkpoint context** via init:
+   ```bash
+   INIT=$(node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js init execute-phase "${PHASE}" --resume-checkpoint "${checkpointId}" --include state)
+   ```
+
+   Parse JSON for: `checkpoint_data` with all resume fields.
+
+3. **Generate continuation prompt**:
+
+   ```markdown
+   <continuation_context>
+   You are resuming work from a previous gsd-executor that hit token limits.
+
+   **Checkpoint ID:** {checkpointId}
+   **Reason:** {reason}
+
+   ### Work Summary
+   {workSummary}
+
+   ### Completed Tasks
+   {completedTasks table}
+
+   ### Current Task
+   {currentTask table}
+
+   ### Pending Tasks
+   {pendingTasks list}
+
+   ### Context for Resume
+   ```json
+   {contextForResume}
+   ```
+
+   ### Decisions Made
+   {decisionsMade}
+
+   ### Files Modified
+   {filesModified}
+   </continuation_context>
+
+   <resume_instructions>
+   1. Verify commits from completed_tasks exist
+   2. Continue from current_task (do not repeat completed work)
+   3. Apply same deviation rules (auto-fix bugs, missing critical functionality)
+   4. Check token budget before expensive operations
+   5. Write next checkpoint when approaching 50% context again
+   </resume_instructions>
+
+   <objective>
+   Resume executing plan {plan} from task {current_task}. Complete remaining tasks and create SUMMARY.md.
+   </objective>
+
+   <execution_context>
+   @/home/feanor/.claude/get-shit-done/workflows/execute-plan.md
+   @/home/feanor/.claude/get-shit-done/templates/summary.md
+   </execution_context>
+
+   <files_to_read>
+   - Plan: {phase_dir}/{plan_file}
+   - State: .planning/STATE.md
+   - Config: .planning/config.json (if exists)
+   </files_to_read>
+
+   <success_criteria>
+   - [ ] Resume from checkpoint and continue execution
+   - [ ] Complete remaining tasks or hit next 50% threshold
+   - [ ] If threshold hit, create new checkpoint
+   - [ ] If all tasks done, create SUMMARY.md
+   </success_criteria>
+   ```
+
+4. **Spawn continuation agent**:
+   ```
+   Task(
+     subagent_type="gsd-executor",
+     model="{executor_model}",
+     prompt=continuation_prompt
+   )
+   ```
+
+5. **Wait for continuation to complete**:
+   - If continuation returns normally → proceed to spot-checks
+   - If continuation returns another HANDOFF → increment generation, repeat from step 1
+   - Max 5 generations for executor agents
+
+6. **Track handoff generation**: Store `handoff_generation` in orchestrator state. Increment on each continuation. Stop after 5 generations and require user intervention.
+
+**Benefits:**
+- Each agent works with fresh 200K context
+- No context degradation across long-running plans
+- Automatic recovery from token limit exhaustion
+- Zero-loss handoffs without user intervention
+</step>
