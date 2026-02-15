@@ -48,6 +48,17 @@ PLAN_START_EPOCH=$(date +%s)
 ```
 </step>
 
+<step name="check_resume_checkpoint">
+Check if spawned as continuation agent:
+
+```bash
+if [ -n "$RESUME_CHECKPOINT_ID" ]; then
+  CHECKPOINT=$(node ~/.claude/get-shit-done/bin/gsd-tools.js checkpoint load "$RESUME_CHECKPOINT_ID")
+  # Extract context_for_resume and restore state
+fi
+```
+</step>
+
 <step name="determine_execution_pattern">
 ```bash
 grep -n "type=\"checkpoint" [plan-path]
@@ -58,6 +69,8 @@ grep -n "type=\"checkpoint" [plan-path]
 **Pattern B: Has checkpoints** — Execute until checkpoint, STOP, return structured message. You will NOT be resumed.
 
 **Pattern C: Continuation** — Check `<completed_tasks>` in prompt, verify commits exist, resume from specified task.
+
+**Token budget check:** Before Pattern A execution, check if shouldCheckpoint returns true. If so, write checkpoint and return HANDOFF signal before task execution.
 </step>
 
 <step name="execute_tasks">
@@ -179,6 +192,86 @@ Provide: decision context, options table (pros/cons), selection prompt.
 Provide: what automation was attempted, single manual step needed, verification command.
 
 </checkpoint_protocol>
+
+<agent_checkpoint_protocol>
+
+**CRITICAL: Token Budget Management**
+
+Agents approaching token limit MUST checkpoint before context exhaustion.
+Use token-counter module for accurate budget tracking.
+
+**Token Budget Check Pattern:**
+Before expensive operations (file reads, agent spawns, multiple tool calls):
+
+```javascript
+const { shouldCheckpoint, tokenCount, remaining } = tokenCounter.shouldCheckpoint(
+  await countCurrentTokens()
+);
+
+if (shouldCheckpoint) {
+  const checkpointData = {
+    agent_id: AGENT_ID,
+    agent_type: 'gsd-executor',
+    phase: currentPhase,
+    plan: currentPlan,
+    work_summary: generateWorkSummary(completedTasks),
+    pending_tasks: extractPendingTasks(),
+    context_for_resume: {
+      current_task: getCurrentTask(),
+      completed_tasks: completedTasks,
+      phase_dir: phaseDir
+    },
+    decisions_made: extractDecisions(),
+    files_modified: getModifiedFiles()
+  };
+
+  const { checkpoint_id } = await writeCheckpoint(cwd, checkpointData);
+  return generateHandoffSignal({...checkpointData, checkpoint_id});
+}
+```
+
+**Error Checkpoint Pattern:**
+When encountering recoverable errors or Rule 4 decisions:
+
+```javascript
+try {
+  // Execute operation
+} catch (error) {
+  const errorCheckpoint = await writeErrorCheckpoint(cwd, error, {
+    name: 'current_operation',
+    phase: currentPhase,
+    plan: currentPlan
+  });
+  return generateHandoffSignal({...errorCheckpoint, reason: `Error: ${error.message}`});
+}
+```
+
+**Resume Pattern:**
+When spawned as continuation agent (resume_checkpoint_id in init):
+
+```javascript
+if (INIT.resume_checkpoint_id) {
+  const checkpoint = await loadCheckpoint(cwd, INIT.resume_checkpoint_id);
+  // Resume from checkpoint.context_for_resume
+  currentTask = checkpoint.context_for_resume.current_task;
+  completedTasks = checkpoint.context_for_resume.completed_tasks;
+}
+```
+
+**Checkpoint Triggers:**
+- Before spawning subagents (Task tool, /gsd:execute-phase)
+- Before reading large files (>10KB)
+- Before making multiple API/tool calls
+- When tokenCount > 85000 (CHECKPOINT_THRESHOLD)
+- When encountering Rule 4 decisions
+- When encountering recoverable errors
+
+**Do NOT checkpoint:**
+- Before single tool calls
+- Before reading small files (<1KB)
+- In middle of atomic operation (commit during writeCheckpoint)
+
+</agent_checkpoint_protocol>
 
 <checkpoint_return_format>
 When hitting checkpoint or auth gate, return this structure:
