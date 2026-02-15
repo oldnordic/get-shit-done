@@ -184,7 +184,73 @@ Execute each wave in sequence. Within a wave: parallel if `PARALLELIZATION=true`
 
    **Important:** Detection happens AFTER agent task completion, not during. The agent's full response is available for parsing.
 
-   **If HANDOFF detected:** Continue to step 5 for spot-checks, then handoff handling will occur (deferred to plan 04-02: continuation agent spawning).
+   **If HANDOFF detected:** Proceed to step 4.5 to spawn continuation agent.
+
+4.5. **Spawn continuation agent:**
+
+   When HANDOFF is detected, spawn a fresh agent of the same type with checkpoint context loaded via `--resume-checkpoint` flag.
+
+   **Flow:**
+
+   1. Parse handoff data from detected HANDOFF signal (already done in step 4)
+   2. Call init with `--resume-checkpoint` flag to load checkpoint data
+   3. Generate continuation prompt with checkpoint context
+   4. Spawn fresh agent of same type with continuation prompt
+   5. Return from wave execution (don't continue to step 5)
+
+   **Load checkpoint data:**
+
+   ```bash
+   INIT=$(node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js init execute-phase "${PHASE}" --resume-checkpoint "${CHECKPOINT_ID}")
+   ```
+
+   Extract from INIT JSON:
+   - `checkpoint_data`: Full checkpoint object with all fields
+   - `resume_checkpoint_id`: Checkpoint ID for reference
+
+   **Continuation prompt template:**
+
+   ```markdown
+   <continuation_context>
+   You are resuming work from previous {agentType} that hit token limits.
+
+   **Checkpoint ID:** {checkpointId}
+   **Reason:** {reason}
+
+   ### Work Summary
+   {workSummary}
+
+   ### Pending Tasks
+   {pendingTasks}
+
+   ### Context for Resume
+   ```json
+   {contextForResume}
+   ```
+   </continuation_context>
+
+   <resume_instructions>
+   1. Load checkpoint from database
+   2. Continue from exact state (no repeats)
+   3. Check token budget again before next expensive operation
+   </resume_instructions>
+
+   <objective>
+   Continue the work from your checkpoint. Complete pending tasks. Create SUMMARY.md when done.
+   </objective>
+   ```
+
+   **Spawn continuation agent:**
+
+   ```javascript
+   Task(
+     subagent_type=handoff.agentType,
+     model=resolveModelInternal(cwd, handoff.agentType),
+     prompt=continuation_prompt
+   )
+   ```
+
+   **After spawning:** Return from wave execution. The continuation agent will complete the plan and write SUMMARY.md.
 
 5. **Report completion — spot-check claims first:**
 
@@ -213,7 +279,7 @@ Execute each wave in sequence. Within a wave: parallel if `PARALLELIZATION=true`
 
 6. **Handle failures:**
 
-   **Known Claude Code bug (classifyHandoffIfNeeded):** If an agent reports "failed" with error containing `classifyHandoffIfNeeded is not defined`, this is a Claude Code runtime bug — not a GSD or agent issue. The error fires in the completion handler AFTER all tool calls finish. In this case: run the same spot-checks as step 4 (SUMMARY.md exists, git commits present, no Self-Check: FAILED). If spot-checks PASS → treat as **successful**. If spot-checks FAIL → treat as real failure below.
+   **Known Claude Code bug (classifyHandoffIfNeeded):** If an agent reports "failed" with error containing `classifyHandoffIfNeeded is not defined`, this is a Claude Code runtime bug — not a GSD or agent issue. The error fires in the completion handler AFTER all tool calls finish. In this case: run the same spot-checks as step 5 (SUMMARY.md exists, git commits present, no Self-Check: FAILED). If spot-checks PASS → treat as **successful**. If spot-checks FAIL → treat as real failure below.
 
    For real failures: report which plan failed → ask "Continue?" or "Stop?" → if continue, dependent plans may also fail. If stop, partial completion report.
 
