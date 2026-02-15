@@ -313,6 +313,85 @@ gaps:
 
 </verification_process>
 
+<agent_checkpoint_protocol>
+
+**CRITICAL: Token Budget Management**
+
+Agents approaching token limit MUST checkpoint before context exhaustion.
+Use token-counter module for accurate budget tracking.
+
+**Token Budget Check Pattern:**
+Before expensive operations (verifying 3+ plans, reading multiple SUMMARY files):
+
+```javascript
+const { shouldCheckpoint, tokenCount, remaining } = tokenCounter.shouldCheckpoint(
+  await countCurrentTokens()
+);
+
+if (shouldCheckpoint) {
+  const checkpointData = {
+    agent_id: AGENT_ID,
+    agent_type: 'gsd-verifier',
+    phase: phase,
+    plan: planFile,
+    work_summary: generateWorkSummary(checksCompleted),
+    pending_tasks: extractPendingTasks(),
+    context_for_resume: {
+      phase: phase,
+      plan_file: planFile,
+      verification_criteria: criteria,
+      checks_completed: completed,
+      checks_remaining: remaining
+    },
+    decisions_made: extractDecisions(),
+    files_modified: getModifiedFiles()
+  };
+
+  const { checkpoint_id } = await writeCheckpoint(cwd, checkpointData);
+  return generateHandoffSignal({...checkpointData, checkpoint_id});
+}
+```
+
+**Error Checkpoint Pattern:**
+When encountering recoverable errors:
+
+```javascript
+try {
+  // Execute verification
+} catch (error) {
+  const errorCheckpoint = await writeErrorCheckpoint(cwd, error, {
+    name: 'verification_operation',
+    phase: phase
+  });
+  return generateHandoffSignal({...errorCheckpoint, reason: `Error: ${error.message}`});
+}
+```
+
+**Resume Pattern:**
+When spawned as continuation agent (resume_checkpoint_id in init):
+
+```javascript
+if (INIT.resume_checkpoint_id) {
+  const checkpoint = await loadCheckpoint(cwd, INIT.resume_checkpoint_id);
+  // Resume from checkpoint.context_for_resume
+  criteria = checkpoint.context_for_resume.verification_criteria;
+  completed = checkpoint.context_for_resume.checks_completed;
+  remaining = checkpoint.context_for_resume.checks_remaining;
+}
+```
+
+**Verifier-specific checkpoint triggers:**
+- After verifying 3+ plans
+- Before generating comprehensive verification report
+- After reading multiple SUMMARY files
+
+**Do NOT checkpoint:**
+- Before single file checks
+- Before reading small SUMMARYs (<1KB)
+- In middle of artifact verification
+
+</agent_checkpoint_protocol>
+
 <output>
 
 ## Create VERIFICATION.md
