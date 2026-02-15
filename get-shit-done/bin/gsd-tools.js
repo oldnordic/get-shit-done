@@ -122,6 +122,7 @@ const { execSync } = require('child_process');
 const { randomUUID } = require('crypto');
 const { initDatabase, SCHEMA_VERSION } = require('../lib/database');
 const { validateCheckpoint } = require('../lib/validation');
+const tokenCounter = require('../lib/token-counter');
 
 // ─── Model Profile Table ─────────────────────────────────────────────────────
 
@@ -4228,7 +4229,7 @@ function cmdCheckpointInit(cwd, raw) {
   output(result, raw);
 }
 
-function cmdCheckpointSave(cwd, checkpointData, raw) {
+async function cmdCheckpointSave(cwd, checkpointData, raw) {
   // Parse checkpointData as JSON if it's a string
   const data = typeof checkpointData === 'string'
     ? JSON.parse(checkpointData)
@@ -4236,6 +4237,51 @@ function cmdCheckpointSave(cwd, checkpointData, raw) {
 
   // Validate checkpoint data
   validateCheckpoint(data);
+
+  // Count tokens in checkpoint data before saving
+  // Calculate checkpoint size by stringify-ing work_summary + pending_tasks + context_for_resume
+  const checkpointContent = JSON.stringify({
+    work_summary: data.work_summary || '',
+    pending_tasks: data.pending_tasks || [],
+    context_for_resume: data.context_for_resume || {}
+  });
+
+  let tokenCount = data.token_count || null;
+  let tokenSource = 'provided';
+
+  if (!tokenCount) {
+    // Try SDK-based counting first
+    try {
+      const countResult = await tokenCounter.countTokens(checkpointContent);
+      tokenCount = countResult.input_tokens;
+      tokenSource = 'sdk';
+    } catch (sdkError) {
+      // Fall back to estimation if SDK unavailable
+      try {
+        tokenCount = tokenCounter.estimateTokens(checkpointContent);
+        tokenSource = 'estimated';
+      } catch (estError) {
+        // If both fail, leave as null
+        tokenCount = null;
+        tokenSource = 'unknown';
+      }
+    }
+  }
+
+  // Include calculated token_count in the checkpoint object
+  if (tokenCount !== null) {
+    data.token_count = tokenCount;
+  }
+
+  // Log token count information
+  const { MAX_CONTEXT_TOKENS, CHECKPOINT_THRESHOLD } = tokenCounter;
+  const percent = tokenCount !== null ? ((tokenCount / MAX_CONTEXT_TOKENS) * 100).toFixed(1) : 'N/A';
+  console.error(`Checkpoint token count: ${tokenCount || 'N/A'} / ${MAX_CONTEXT_TOKENS} (${percent}%) [source: ${tokenSource}]`);
+
+  // Display warning if approaching threshold
+  if (tokenCount !== null && tokenCount > CHECKPOINT_THRESHOLD) {
+    console.error(`WARNING: Approaching token limit (${tokenCount} > ${CHECKPOINT_THRESHOLD}) - recommend checkpoint soon`);
+  }
 
   // Generate checkpoint_id if not provided
   const checkpointId = data.checkpoint_id || randomUUID();
@@ -4309,7 +4355,9 @@ function cmdCheckpointSave(cwd, checkpointData, raw) {
 
   const result = {
     checkpoint_id: savedId,
-    saved: true
+    saved: true,
+    token_count: tokenCount,
+    token_source: tokenSource
   };
 
   output(result, raw);
@@ -4375,7 +4423,12 @@ function cmdCheckpointList(cwd, filters, raw) {
     params.push(filters.status);
   }
 
-  sql += ' ORDER BY checkpointed_at DESC';
+  // Handle sorting
+  if (filters.sort === 'tokens') {
+    sql += ' ORDER BY token_count DESC';
+  } else {
+    sql += ' ORDER BY checkpointed_at DESC';
+  }
 
   if (filters.limit) {
     sql += ' LIMIT ?';
@@ -4386,7 +4439,195 @@ function cmdCheckpointList(cwd, filters, raw) {
   const rows = stmt.all(...params);
   db.close();
 
-  output(rows, raw);
+  // Format token_count for display (show "N/A" for null)
+  const formattedRows = rows.map(row => ({
+    ...row,
+    token_count: row.token_count !== null ? row.token_count : 'N/A'
+  }));
+
+  output(formattedRows, raw);
+}
+
+async function cmdCheckpointCount(cwd, content, options, raw) {
+  const { file } = options;
+
+  let inputContent = content;
+
+  // Read from file if --file flag provided
+  if (file) {
+    const filePath = path.resolve(cwd, file);
+    try {
+      inputContent = fs.readFileSync(filePath, 'utf-8');
+    } catch (err) {
+      error(`Failed to read file: ${err.message}`);
+    }
+  }
+
+  if (!inputContent) {
+    error('Content or --file path required');
+  }
+
+  let tokenCount;
+  let source;
+
+  // Try SDK-based counting first
+  try {
+    const countResult = await tokenCounter.countTokens(inputContent);
+    tokenCount = countResult.input_tokens;
+    source = 'sdk';
+  } catch (sdkError) {
+    // Fall back to estimation
+    try {
+      tokenCount = tokenCounter.estimateTokens(inputContent);
+      source = 'estimated';
+    } catch (estError) {
+      error(`Token counting failed: ${estError.message}`);
+    }
+  }
+
+  const { MAX_CONTEXT_TOKENS, CHECKPOINT_THRESHOLD } = tokenCounter;
+  const percent = ((tokenCount / MAX_CONTEXT_TOKENS) * 100).toFixed(1);
+  const remaining = MAX_CONTEXT_TOKENS - tokenCount;
+
+  const result = {
+    input_tokens: tokenCount,
+    percent_used: `${percent}%`,
+    remaining_tokens: remaining,
+    max_tokens: MAX_CONTEXT_TOKENS,
+    source
+  };
+
+  // Add warning if approaching threshold
+  if (tokenCount > CHECKPOINT_THRESHOLD) {
+    result.warning = 'Approaching token limit - recommend checkpoint soon';
+  }
+
+  // For non-raw output, format nicely
+  if (!raw) {
+    console.error(`${tokenCount} tokens (~${percent}% of ${MAX_CONTEXT_TOKENS})`);
+    if (tokenCount > CHECKPOINT_THRESHOLD) {
+      console.error(`WARNING: Approaching token limit`);
+    }
+  }
+
+  output(result, raw);
+}
+
+async function cmdCheckpointStatus(cwd, raw) {
+  // Query most recent checkpoint from database
+  const db = initDatabase(cwd);
+
+  const stmt = db.prepare(`
+    SELECT checkpoint_id, agent_id, token_count, checkpointed_at
+    FROM agent_handoffs
+    ORDER BY checkpointed_at DESC
+    LIMIT 1
+  `);
+
+  const row = stmt.get();
+  db.close();
+
+  if (!row) {
+    const result = {
+      status: 'no_checkpoints',
+      message: 'No checkpoints found'
+    };
+
+    if (!raw) {
+      console.error('No checkpoints found. Save a checkpoint first.');
+    }
+
+    output(result, raw);
+    return;
+  }
+
+  const { MAX_CONTEXT_TOKENS, CHECKPOINT_THRESHOLD } = tokenCounter;
+  const tokenCount = row.token_count || 0;
+  const percent = tokenCount > 0 ? ((tokenCount / MAX_CONTEXT_TOKENS) * 100).toFixed(1) : '0.0';
+  const remaining = MAX_CONTEXT_TOKENS - tokenCount;
+
+  // Determine status level
+  let status = 'OK';
+  if (tokenCount > CHECKPOINT_THRESHOLD) {
+    status = 'CRITICAL';
+  } else if (tokenCount > (MAX_CONTEXT_TOKENS * 0.5)) {
+    status = 'WARNING';
+  }
+
+  const result = {
+    checkpoint_id: row.checkpoint_id,
+    token_count: tokenCount,
+    max_tokens: MAX_CONTEXT_TOKENS,
+    percent_used: `${percent}%`,
+    remaining_tokens: remaining,
+    status
+  };
+
+  if (!raw) {
+    console.error('Token Budget Status');
+    console.error('===================');
+    console.error(`Last checkpoint: ${row.checkpoint_id}`);
+    console.error(`Token count: ${tokenCount} / ${MAX_CONTEXT_TOKENS}`);
+    console.error(`Used: ${percent}%`);
+    console.error(`Remaining: ${remaining} tokens`);
+    console.error(`Status: ${status}`);
+  }
+
+  output(result, raw);
+}
+
+async function checkAndTriggerCheckpoint(checkpointData, options = {}) {
+  /**
+   * Checkpoint trigger detection helper
+   *
+   * Counts tokens in checkpointData and returns recommendation.
+   * If options.autoSave is true and shouldCheckpoint is true, auto-saves.
+   *
+   * @param {Object} checkpointData - Checkpoint data object
+   * @param {Object} options - Options
+   * @param {boolean} options.autoSave - Auto-save checkpoint if threshold exceeded
+   * @param {string} options.agentId - Agent ID for auto-save
+   * @returns {Promise<{shouldCheckpoint: boolean, tokenCount: number, remaining: number}>}
+   */
+  const { MAX_CONTEXT_TOKENS, CHECKPOINT_THRESHOLD } = tokenCounter;
+
+  // Count tokens in checkpoint data
+  const checkpointContent = JSON.stringify(checkpointData);
+  let tokenCount;
+
+  try {
+    const countResult = await tokenCounter.countTokens(checkpointContent);
+    tokenCount = countResult.input_tokens;
+  } catch (sdkError) {
+    try {
+      tokenCount = tokenCounter.estimateTokens(checkpointContent);
+    } catch (estError) {
+      tokenCount = 0;
+    }
+  }
+
+  const shouldCheckpoint = tokenCount > CHECKPOINT_THRESHOLD;
+  const remaining = MAX_CONTEXT_TOKENS - tokenCount;
+
+  // Auto-save if requested
+  if (shouldCheckpoint && options.autoSave) {
+    const saveData = {
+      ...checkpointData,
+      token_count: tokenCount
+    };
+
+    if (!saveData.agent_id && options.agentId) {
+      saveData.agent_id = options.agentId;
+    }
+
+    await cmdCheckpointSave(process.cwd(), saveData, true);
+  }
+
+  return {
+    shouldCheckpoint,
+    tokenCount,
+    remaining
+  };
 }
 
 // ─── CLI Router ───────────────────────────────────────────────────────────────
@@ -4765,7 +5006,7 @@ async function main() {
       } else if (subcommand === 'save') {
         const data = args[2] ? JSON.parse(args[2]) : null;
         if (!data) error('checkpoint data required as JSON string');
-        cmdCheckpointSave(cwd, data, raw);
+        await cmdCheckpointSave(cwd, data, raw);
       } else if (subcommand === 'load') {
         const agentIdx = args.indexOf('--agent');
         if (agentIdx === -1) error('--agent <id> required');
@@ -4775,12 +5016,22 @@ async function main() {
         const agentIdx = args.indexOf('--agent');
         const statusIdx = args.indexOf('--status');
         const limitIdx = args.indexOf('--limit');
+        const sortIdx = args.indexOf('--sort');
         if (agentIdx !== -1) filters.agent_id = args[agentIdx + 1];
         if (statusIdx !== -1) filters.status = args[statusIdx + 1];
         if (limitIdx !== -1) filters.limit = parseInt(args[limitIdx + 1], 10);
+        if (sortIdx !== -1) filters.sort = args[sortIdx + 1];
         cmdCheckpointList(cwd, filters, raw);
+      } else if (subcommand === 'count') {
+        const content = args[2] || '';
+        const fileIdx = args.indexOf('--file');
+        const options = {};
+        if (fileIdx !== -1) options.file = args[fileIdx + 1];
+        await cmdCheckpointCount(cwd, content, options, raw);
+      } else if (subcommand === 'status') {
+        await cmdCheckpointStatus(cwd, raw);
       } else {
-        error('Unknown checkpoint subcommand. Available: init, save, load, list');
+        error('Unknown checkpoint subcommand. Available: init, save, load, list, count, status');
       }
       break;
     }
