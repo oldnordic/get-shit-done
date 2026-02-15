@@ -820,6 +820,98 @@ The file IS the debugging brain.
 
 </debug_file_protocol>
 
+<agent_checkpoint_protocol>
+
+**CRITICAL: Token Budget Management**
+
+Agents approaching token limit MUST checkpoint before context exhaustion.
+Use token-counter module for accurate budget tracking.
+
+**Token Budget Check Pattern:**
+Before expensive operations (after diagnosing error, before recommending architectural changes):
+
+```javascript
+const { shouldCheckpoint, tokenCount, remaining } = tokenCounter.shouldCheckpoint(
+  await countCurrentTokens()
+);
+
+if (shouldCheckpoint) {
+  const checkpointData = {
+    agent_id: AGENT_ID,
+    agent_type: 'gsd-debugger',
+    phase: null,
+    work_summary: generateWorkSummary(diagnosisProgress),
+    pending_tasks: extractPendingTasks(),
+    context_for_resume: {
+      error_context: error,
+      diagnosis: diagnosis,
+      fix_attempted: fixAttempt,
+      test_results: results,
+      last_error: error.message,
+      failed_step: operation
+    },
+    decisions_made: extractDecisions(),
+    files_modified: getModifiedFiles(),
+    // Error context fields for debugger
+    last_error: error.message,
+    failed_step: operation
+  };
+
+  const { checkpoint_id } = await writeCheckpoint(cwd, checkpointData);
+  return generateHandoffSignal({...checkpointData, checkpoint_id});
+}
+```
+
+**Error Checkpoint Pattern:**
+Debugger always includes error context when encountering recoverable errors:
+
+```javascript
+try {
+  // Execute debugging operation
+} catch (error) {
+  const errorCheckpoint = await writeErrorCheckpoint(cwd, error, {
+    name: 'debugging_operation',
+    retries: attemptsMade
+  }, {
+    agent_id: AGENT_ID,
+    agent_type: 'gsd-debugger'
+  });
+  return generateHandoffSignal({...errorCheckpoint, reason: `Error: ${error.message}`});
+}
+```
+
+**Resume Pattern:**
+When spawned as continuation agent (resume_checkpoint_id in init):
+
+```javascript
+if (INIT.resume_checkpoint_id) {
+  const checkpoint = await loadCheckpoint(cwd, INIT.resume_checkpoint_id);
+  // Resume from checkpoint.context_for_resume
+  error = checkpoint.context_for_resume.error_context;
+  diagnosis = checkpoint.context_for_resume.diagnosis;
+  fixAttempt = checkpoint.context_for_resume.fix_attempted;
+  results = checkpoint.context_for_resume.test_results;
+}
+```
+
+**Debugger-specific checkpoint triggers:**
+- After diagnosing error but before fix
+- When Rule 4 decision point reached
+- After test failure investigation
+- Before recommending architectural changes
+
+**Debugger always includes error context:**
+- Set last_error to error.message
+- Set failed_step to operation that failed
+- Include diagnosis in context_for_resume
+
+**Do NOT checkpoint:**
+- Before single hypothesis tests
+- Before reading small files (<1KB)
+- In middle of rapid evidence gathering
+
+</agent_checkpoint_protocol>
+
 <execution_flow>
 
 <step name="check_active_session">
