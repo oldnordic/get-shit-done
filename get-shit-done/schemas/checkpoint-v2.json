@@ -1,0 +1,70 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": ["agent_id", "agent_type", "work_summary", "pending_tasks", "context_for_resume"],
+  "properties": {
+    "checkpoint_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "agent_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "agent_type": {
+      "type": "string",
+      "enum": ["gsd-executor", "gsd-planner", "gsd-phase-researcher", "gsd-project-researcher", "gsd-verifier", "gsd-codebase-mapper", "gsd-debugger"]
+    },
+    "phase": {
+      "type": "string"
+    },
+    "plan": {
+      "type": "string"
+    },
+    "work_summary": {
+      "type": "string"
+    },
+    "pending_tasks": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "context_for_resume": {
+      "type": "object"
+    },
+    "decisions_made": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "nullable": true
+    },
+    "files_modified": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "nullable": true
+    },
+    "token_count": {
+      "type": "integer",
+      "minimum": 0,
+      "nullable": true
+    },
+    "last_error": {
+      "type": "string",
+      "nullable": true
+    },
+    "failed_step": {
+      "type": "string",
+      "nullable": true
+    },
+    "retry_count": {
+      "type": "integer",
+      "minimum": 0,
+      "nullable": true
+    }
+  },
+  "additionalProperties": false
+}

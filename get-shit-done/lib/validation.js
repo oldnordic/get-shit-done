@@ -7,13 +7,15 @@
  */
 
 const Ajv = require('ajv');
-const checkpointSchema = require('../schemas/checkpoint-v1.json');
+const checkpointSchemaV1 = require('../schemas/checkpoint-v1.json');
+const checkpointSchemaV2 = require('../schemas/checkpoint-v2.json');
 
 // Create ajv instance with allErrors for comprehensive validation messages
 const ajv = new Ajv({ allErrors: true });
 
-// Compile the validator once for reuse
-const _validate = ajv.compile(checkpointSchema);
+// Compile the validators once for reuse
+const _validateV1 = ajv.compile(checkpointSchemaV1);
+const _validateV2 = ajv.compile(checkpointSchemaV2);
 
 /**
  * Returns the compiled ajv validator for external use.
@@ -24,7 +26,18 @@ const _validate = ajv.compile(checkpointSchema);
  * @returns {Function} Compiled ajv validate function
  */
 function compileValidator() {
-  return _validate;
+  return _validateV1;
+}
+
+/**
+ * Returns the compiled v2 ajv validator for external use.
+ *
+ * Use this if you need raw ajv validation results for v2 checkpoints.
+ *
+ * @returns {Function} Compiled ajv validate function for v2
+ */
+function compileValidatorV2() {
+  return _validateV2;
 }
 
 /**
@@ -54,11 +67,11 @@ function compileValidator() {
  *   //        /work_summary: must have required property 'work_summary'
  */
 function validateCheckpoint(data) {
-  const valid = _validate(data);
+  const valid = _validateV1(data);
 
   if (!valid) {
     // Format all errors into readable messages
-    const errors = _validate.errors.map((err) => {
+    const errors = _validateV1.errors.map((err) => {
       const path = err.instancePath || 'root';
       return `${path}: ${err.message}`;
     });
@@ -69,7 +82,59 @@ function validateCheckpoint(data) {
   return true;
 }
 
+/**
+ * Validates a checkpoint object against the checkpoint-v2 schema.
+ *
+ * V2 schema extends v1 with error context fields:
+ * - last_error (string, nullable): Error message from failure
+ * - failed_step (string, nullable): Name of operation that failed
+ * - retry_count (integer, nullable): Number of retry attempts
+ *
+ * Throws an Error with human-readable messages if validation fails.
+ * Returns true if validation passes.
+ *
+ * @param {object} data - The checkpoint data to validate
+ * @returns {true} If validation passes
+ * @throws {Error} If validation fails, with all error messages joined by newline
+ *
+ * @example
+ *   // Valid v2 checkpoint - returns true
+ *   validateCheckpointV2({
+ *     agent_id: '123e4567-e89b-12d3-a456-426614174000',
+ *     agent_type: 'gsd-executor',
+ *     work_summary: 'Failed during task execution',
+ *     pending_tasks: ['task 2'],
+ *     context_for_resume: { task: 2 },
+ *     last_error: 'Database connection timeout',
+ *     failed_step: 'connect_to_db',
+ *     retry_count: 3
+ *   });
+ *
+ * @example
+ *   // Invalid v2 checkpoint - throws Error
+ *   validateCheckpointV2({ agent_id: 'test' });
+ *   // Error: /agent_type: must be equal to one of the allowed values
+ *   //        /work_summary: must have required property 'work_summary'
+ */
+function validateCheckpointV2(data) {
+  const valid = _validateV2(data);
+
+  if (!valid) {
+    // Format all errors into readable messages
+    const errors = _validateV2.errors.map((err) => {
+      const path = err.instancePath || 'root';
+      return `${path}: ${err.message}`;
+    });
+
+    throw new Error(`Checkpoint v2 validation failed:\n${errors.join('\n')}`);
+  }
+
+  return true;
+}
+
 module.exports = {
   compileValidator,
-  validateCheckpoint
+  compileValidatorV2,
+  validateCheckpoint,
+  validateCheckpointV2
 };
