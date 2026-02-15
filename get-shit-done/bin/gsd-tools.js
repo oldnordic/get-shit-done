@@ -4696,6 +4696,73 @@ async function checkAndTriggerCheckpoint(checkpointData, options = {}) {
   };
 }
 
+// ─── Handoff Commands ───────────────────────────────────────────────────────────
+
+async function cmdHandoffGenerate(cwd, checkpointId, agentType, options = {}) {
+  /**
+   * Generate HANDOFF signal from checkpoint data
+   *
+   * Loads checkpoint from database and generates standardized HANDOFF signal.
+   * Additional data can be provided via --json flag (reads from stdin).
+   *
+   * Usage: gsd-tools handoff generate <checkpoint-id> <agent-type> [options]
+   * Options:
+   *   --reason <text>     Handoff reason (default: "Token budget approaching limit")
+   *   --next-agent <type> Next agent type (default: same as current)
+   *   --work-summary <text> Work summary (default: loaded from checkpoint)
+   *   --json              Read additional data from stdin (completedTasks, pendingTasks, etc.)
+   */
+
+  const db = initDatabase(cwd);
+
+  // Load checkpoint data from database
+  const stmt = db.prepare(`
+    SELECT checkpoint_id, agent_id, agent_type, phase, plan,
+           work_summary, pending_tasks, context_for_resume,
+           decisions_made, files_modified
+    FROM agent_handoffs
+    WHERE checkpoint_id = ?
+  `);
+
+  const row = stmt.get(checkpointId);
+  db.close();
+
+  if (!row) {
+    error(`Checkpoint ${checkpointId} not found in database`);
+  }
+
+  // Parse JSON fields from database
+  const pendingTasks = row.pending_tasks ? JSON.parse(row.pending_tasks) : [];
+  const contextForResume = row.context_for_resume ? JSON.parse(row.context_for_resume) : {};
+  const decisionsMade = row.decisions_made ? JSON.parse(row.decisions_made) : [];
+  const filesModified = row.files_modified ? JSON.parse(row.files_modified) : [];
+
+  // Build handoff data with defaults from database
+  const handoffData = {
+    agentType: agentType,
+    checkpointId: checkpointId,
+    workSummary: options.workSummary || row.work_summary || 'Work checkpoint',
+    completedTasks: options.completedTasks || [],
+    currentTask: options.currentTask || {
+      plan: row.phase || 'N/A',
+      task: row.plan || 'N/A',
+      status: 'in_progress'
+    },
+    pendingTasks: options.pendingTasks || pendingTasks,
+    contextForResume: contextForResume,
+    decisionsMade: decisionsMade,
+    filesModified: filesModified,
+    reason: options.reason || 'Token budget approaching limit',
+    nextAgent: options.nextAgent || agentType
+  };
+
+  // Generate the HANDOFF signal
+  const signal = generateHandoffSignal(handoffData);
+
+  // Output the signal
+  process.stdout.write(signal);
+}
+
 // ─── CLI Router ───────────────────────────────────────────────────────────────
 
 async function main() {
@@ -4708,7 +4775,7 @@ async function main() {
   const cwd = process.cwd();
 
   if (!command) {
-    error('Usage: gsd-tools <command> [args] [--raw]\nCommands: state, checkpoint, resolve-model, find-phase, commit, verify-summary, verify, frontmatter, template, generate-slug, current-timestamp, list-todos, verify-path-exists, config-ensure-section, init');
+    error('Usage: gsd-tools <command> [args] [--raw]\nCommands: state, checkpoint, handoff, resolve-model, find-phase, commit, verify-summary, verify, frontmatter, template, generate-slug, current-timestamp, list-todos, verify-path-exists, config-ensure-section, init');
   }
 
   switch (command) {
@@ -5115,6 +5182,31 @@ async function main() {
         limit: limitIdx !== -1 ? parseInt(args[limitIdx + 1], 10) : 10,
         freshness: freshnessIdx !== -1 ? args[freshnessIdx + 1] : null,
       }, raw);
+      break;
+    }
+
+    case 'handoff': {
+      const subcommand = args[1];
+      if (subcommand === 'generate') {
+        const checkpointId = args[2];
+        const agentType = args[3];
+        if (!checkpointId) error('checkpoint-id required');
+        if (!agentType) error('agent-type required');
+
+        // Parse optional flags
+        const reasonIdx = args.indexOf('--reason');
+        const nextAgentIdx = args.indexOf('--next-agent');
+        const workSummaryIdx = args.indexOf('--work-summary');
+
+        const options = {};
+        if (reasonIdx !== -1) options.reason = args[reasonIdx + 1];
+        if (nextAgentIdx !== -1) options.nextAgent = args[nextAgentIdx + 1];
+        if (workSummaryIdx !== -1) options.workSummary = args[workSummaryIdx + 1];
+
+        await cmdHandoffGenerate(cwd, checkpointId, agentType, options);
+      } else {
+        error('Unknown handoff subcommand. Available: generate');
+      }
       break;
     }
 
