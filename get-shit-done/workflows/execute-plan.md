@@ -228,6 +228,168 @@ Errors: RED doesn't fail → investigate test/existing feature. GREEN doesn't pa
 See `~/.claude/get-shit-done/references/tdd.md` for structure.
 </tdd_plan_execution>
 
+<handoff_return>
+
+## HANDOFF Return for Agents
+
+When approaching the token limit threshold, agents must return a HANDOFF signal to trigger orchestrator spawning of a continuation agent.
+
+### When to Return HANDOFF
+
+**Check token budget before expensive operations:**
+```javascript
+// In agent execution, before file reads, agent spawns, or multiple tool calls
+const { shouldCheckpoint } = require('/home/feanor/Projects/get-shit-done/get-shit-done/lib/token-counter');
+
+// Estimate current context usage
+const currentTokens = estimateContextUsage();
+const { shouldCheckpoint, remaining } = shouldCheckpoint(currentTokens);
+
+if (shouldCheckpoint) {
+  // Time to handoff - write checkpoint and return HANDOFF signal
+  await writeCheckpointAndHandoff();
+  return; // Exit cleanly, orchestrator will spawn continuation
+}
+```
+
+**Threshold indicators:**
+- Token count approaching 85K (CHECKPOINT_THRESHOLD from token-counter.js)
+- Response generation slowing down
+- 3-5 tasks completed in current batch
+- Multiple decisions or deviations made
+
+### HANDOFF Signal Format
+
+The HANDOFF signal uses the `## HANDOFF` header for reliable orchestrator detection:
+
+```markdown
+## HANDOFF
+
+**Agent:** gsd-executor
+**Checkpoint ID:** 123e4567-e89b-12d3-a456-426614174000
+**Reason:** Token budget approaching limit
+**Next Agent:** gsd-executor
+
+### Work Summary
+Completed database schema creation with agent_handoffs and agent_sessions tables. Implemented checkpoint writer module with token counting.
+
+### Completed Tasks
+| Task | Commit |
+|------|--------|
+| Create agent_handoffs table | abc123f |
+| Create agent_sessions table | def456g |
+| Implement checkpoint-writer.js | ghi789k |
+
+### Current Task
+| Plan | Task | Status |
+|------|------|--------|
+| 03-04 | Add token counting | in_progress |
+
+### Pending Tasks
+- Add token counting integration
+- Write checkpoint tests
+- Document HANDOFF signal format
+
+### Context for Resume
+```json
+{
+  "phase": "03",
+  "plan": "04",
+  "current_task": 4,
+  "completed_tasks": [1, 2, 3],
+  "decisions_made": ["Use v2 schema for error context"],
+  "files_modified": ["lib/database.js", "lib/checkpoint-writer.js"]
+}
+```
+
+### Decisions Made
+- Use v2 schema for error context
+- Token counting before database write
+
+### Files Modified
+- `lib/database.js`
+- `lib/checkpoint-writer.js`
+- `schemas/checkpoint-v2.json`
+```
+
+### Returning HANDOFF Signal
+
+After writing checkpoint, generate and return HANDOFF signal:
+
+```javascript
+const { generateHandoffSignal } = require('/home/feanor/Projects/get-shit-done/get-shit-done/lib/handoff-signaler');
+
+async function writeCheckpointAndHandoff() {
+  const { writeCheckpoint } = require('/home/feanor/Projects/get-shit-done/get-shit-done/lib/checkpoint-writer');
+
+  // Write checkpoint to database
+  const result = await writeCheckpoint(process.cwd(), {
+    agent_id: currentAgentId,
+    agent_type: 'gsd-executor',
+    phase: currentPhase,
+    plan: currentPlan,
+    work_summary: 'Completed: tasks 1-5 summary here',
+    pending_tasks: ['Task 6 description', 'Task 7 description'],
+    context_for_resume: {
+      phase: currentPhase,
+      plan: currentPlan,
+      current_task: 6,
+      completed_tasks: [1, 2, 3, 4, 5],
+      // ... other resume context
+    },
+    decisions_made: ['Decision 1', 'Decision 2'],
+    files_modified: ['path/to/file1.js', 'path/to/file2.js']
+  });
+
+  // Generate HANDOFF signal
+  const handoffSignal = generateHandoffSignal({
+    agentType: 'gsd-executor',
+    checkpointId: result.checkpoint_id,
+    workSummary: 'Completed: tasks 1-5 summary here',
+    completedTasks: [
+      { description: 'Task 1 name', commit: 'abc123' },
+      { description: 'Task 2 name', commit: 'def456' }
+    ],
+    currentTask: {
+      plan: currentPlan,
+      task: 6,
+      status: 'pending'
+    },
+    pendingTasks: ['Task 6 description', 'Task 7 description'],
+    contextForResume: {
+      phase: currentPhase,
+      plan: currentPlan,
+      current_task: 6,
+      completed_tasks: [1, 2, 3, 4, 5]
+    },
+    decisionsMade: ['Decision 1', 'Decision 2'],
+    filesModified: ['path/to/file1.js', 'path/to/file2.js'],
+    reason: 'Token budget approaching limit',
+    nextAgent: 'gsd-executor'
+  });
+
+  // Return HANDOFF signal to orchestrator
+  return handoffSignal;
+}
+```
+
+### What Happens Next
+
+After agent returns HANDOFF signal:
+1. **Orchestrator detects** `## HANDOFF` header in agent response
+2. **Orchestrator parses** signal using `parseHandoffSignal()` from handoff-signaler.js
+3. **Orchestrator spawns** continuation agent with checkpoint context via `--resume-checkpoint` flag
+4. **Continuation agent loads** checkpoint and resumes from `current_task`
+5. **Agent exits cleanly** - no further action needed
+
+**Key points:**
+- Agent does NOT spawn continuation directly - orchestrator handles spawning
+- Agent exits immediately after returning HANDOFF signal
+- Continuation agent receives fresh 200K context with checkpoint data
+- No manual intervention required - fully automated
+
+</handoff_return>
+
 <task_commit>
 ## Task Commit Protocol
 
