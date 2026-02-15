@@ -20,8 +20,9 @@ const fs = require('fs');
 /**
  * Current schema version - increment when schema changes
  * Stored in SQLite user_version pragma for migration tracking
+ * v2: Added error context columns (last_error, failed_step, retry_count) to agent_handoffs
  */
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 /**
  * Initialize the GSD agents database
@@ -29,6 +30,8 @@ const SCHEMA_VERSION = 1;
  * Creates .planning directory if missing, opens the database,
  * enables WAL mode for concurrent access, and initializes schema
  * if this is a new database or schema version is outdated.
+ *
+ * Runs migrations incrementally based on current schema version.
  *
  * @param {string} cwd - Current working directory (typically process.cwd())
  * @returns {Database} Open database connection (caller is responsible for closing)
@@ -51,9 +54,12 @@ function initDatabase(cwd) {
   // Check current schema version
   const currentVersion = db.pragma('user_version', { simple: true });
 
-  // Only create schema if not at current version
-  if (currentVersion < SCHEMA_VERSION) {
+  // Run migrations incrementally
+  if (currentVersion < 1) {
     createSchema(db);
+  }
+  if (currentVersion < 2) {
+    addErrorContextColumns(db);
   }
 
   return db;
@@ -132,6 +138,41 @@ function createSchema(db) {
 
   // Set schema version
   db.pragma(`user_version = ${SCHEMA_VERSION}`);
+}
+
+/**
+ * Migration v2: Add error context columns to agent_handoffs table
+ *
+ * Adds three columns for error recovery context:
+ * - last_error TEXT: Error message from failed operation
+ * - failed_step TEXT: Name of the operation that failed
+ * - retry_count INTEGER: Number of retry attempts made
+ *
+ * Uses ALTER TABLE ADD COLUMN which is safe for existing databases.
+ * Columns are nullable to preserve existing records.
+ *
+ * @param {Database} db - Open database connection
+ */
+function addErrorContextColumns(db) {
+  // Check if columns already exist (defensive check)
+  const columns = db.prepare('PRAGMA table_info(agent_handoffs)').all();
+  const columnNames = new Set(columns.map((c) => c.name));
+
+  if (columnNames.has('last_error')) {
+    // Migration already applied, just update version
+    db.pragma('user_version = 2');
+    return;
+  }
+
+  // Add error context columns
+  db.exec(`
+    ALTER TABLE agent_handoffs ADD COLUMN last_error TEXT;
+    ALTER TABLE agent_handoffs ADD COLUMN failed_step TEXT;
+    ALTER TABLE agent_handoffs ADD COLUMN retry_count INTEGER;
+  `);
+
+  // Set schema version to 2
+  db.pragma('user_version = 2');
 }
 
 module.exports = {
