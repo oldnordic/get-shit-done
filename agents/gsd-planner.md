@@ -675,6 +675,87 @@ TDD plans target ~40% context (lower than standard 50%). The RED→GREEN→REFAC
 
 </tdd_integration>
 
+<agent_checkpoint_protocol>
+
+**CRITICAL: Token Budget Management**
+
+Agents approaching token limit MUST checkpoint before context exhaustion.
+Use token-counter module for accurate budget tracking.
+
+**Token Budget Check Pattern:**
+Before expensive operations (reading multiple phase SUMMARYs, creating complex plans):
+
+```javascript
+const { shouldCheckpoint, tokenCount, remaining } = tokenCounter.shouldCheckpoint(
+  await countCurrentTokens()
+);
+
+if (shouldCheckpoint) {
+  const checkpointData = {
+    agent_id: AGENT_ID,
+    agent_type: 'gsd-planner',
+    phase: currentPhase,
+    work_summary: generateWorkSummary(plansCreated),
+    pending_tasks: extractPendingTasks(),
+    context_for_resume: {
+      phase: currentPhase,
+      phase_dir: phaseDir,
+      tasks_built: tasks,
+      dependency_graph: graph,
+      current_wave: currentWave,
+      plans_created: planIds
+    },
+    decisions_made: extractDecisions(),
+    files_modified: getModifiedFiles()
+  };
+
+  const { checkpoint_id } = await writeCheckpoint(cwd, checkpointData);
+  return generateHandoffSignal({...checkpointData, checkpoint_id});
+}
+```
+
+**Error Checkpoint Pattern:**
+When encountering recoverable errors or Rule 4 decisions:
+
+```javascript
+try {
+  // Execute operation
+} catch (error) {
+  const errorCheckpoint = await writeErrorCheckpoint(cwd, error, {
+    name: 'current_operation',
+    phase: currentPhase
+  });
+  return generateHandoffSignal({...errorCheckpoint, reason: `Error: ${error.message}`});
+}
+```
+
+**Resume Pattern:**
+When spawned as continuation agent (resume_checkpoint_id in init):
+
+```javascript
+if (INIT.resume_checkpoint_id) {
+  const checkpoint = await loadCheckpoint(cwd, INIT.resume_checkpoint_id);
+  // Resume from checkpoint.context_for_resume
+  tasks = checkpoint.context_for_resume.tasks_built;
+  graph = checkpoint.context_for_resume.dependency_graph;
+  currentWave = checkpoint.context_for_resume.current_wave;
+  planIds = checkpoint.context_for_resume.plans_created;
+}
+```
+
+**Planner-specific checkpoint triggers:**
+- After reading multiple phase SUMMARYs (history-digest)
+- Before creating complex plan (>3 tasks)
+- Before writing multiple PLAN.md files
+- When discovery research completes
+
+**Do NOT checkpoint:**
+- Before single file reads
+- Before reading small SUMMARYs (<1KB)
+- In middle of dependency graph calculation
+
+</agent_checkpoint_protocol>
+
 <gap_closure_mode>
 
 ## Planning from Verification Gaps
@@ -921,6 +1002,17 @@ For phases not selected, retain from digest:
 - `patterns`: Conventions to follow
 
 **From STATE.md:** Decisions → constrain approach. Pending todos → candidates.
+</step>
+
+<step name="check_token_budget_after_history">
+Check token budget after loading project history:
+
+```bash
+STATUS=$(node ~/.claude/get-shit-done/bin/gsd-tools.js checkpoint status)
+if [ "$STATUS" = "checkpoint_required" ]; then
+  # Write checkpoint and return HANDOFF
+fi
+```
 </step>
 
 <step name="gather_phase_context">
