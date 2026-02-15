@@ -468,6 +468,283 @@ Orchestrator: ~10-15% context. Subagents: fresh 200k each. No polling (Task bloc
 
 **Handoff Loop Token Management:** When agents hit ~50% context, they write checkpoint and return HANDOFF signal. Orchestrator parses signal, spawns fresh continuation agent with checkpoint context via --resume-checkpoint flag. Each handoff generation gets fresh 200K context. Max 5 generations prevents infinite loops.
 
+</context_efficiency>
+
+<handoff_flow>
+
+## HANDOFF Flow Documentation
+
+The HANDOFF flow enables agents to transparently continue work across token budget boundaries by spawning fresh continuation agents with checkpoint context.
+
+### Complete Flow with Examples
+
+**Step 1: Agent detects token limit**
+```javascript
+// Agent monitors context usage during execution
+const { shouldCheckpoint } = require('/home/feanor/Projects/get-shit-done/get-shit-done/lib/token-counter');
+
+const currentTokens = estimateContextUsage();
+const { shouldCheckpoint: shouldHandoff } = shouldCheckpoint(currentTokens);
+
+if (shouldHandoff) {
+  // Time to handoff - write checkpoint and return HANDOFF signal
+  await writeCheckpointAndHandoff();
+  return;
+}
+```
+
+**Step 2: Agent writes checkpoint via checkpoint_writer**
+```javascript
+const { writeCheckpoint } = require('/home/feanor/Projects/get-shit-done/get-shit-done/lib/checkpoint-writer');
+
+const result = await writeCheckpoint(process.cwd(), {
+  agent_id: currentAgentId,
+  agent_type: 'gsd-executor',
+  phase: '04',
+  plan: '04',
+  work_summary: 'Completed HANDOFF return instructions documentation',
+  pending_tasks: ['Add handoff flow documentation', 'Add troubleshooting section'],
+  context_for_resume: {
+    phase: '04',
+    plan: '04',
+    current_task: 2,
+    completed_tasks: [1],
+    commits: ['ec3ea42']
+  },
+  decisions_made: ['Add <handoff_return> section to execute-plan.md'],
+  files_modified: ['get-shit-done/workflows/execute-plan.md']
+});
+// Returns: { checkpoint_id: 'uuid...', token_count: 42000, should_handoff: true }
+```
+
+**Step 3: Agent returns HANDOFF signal via handoff_signaler**
+```javascript
+const { generateHandoffSignal } = require('/home/feanor/Projects/get-shit-done/get-shit-done/lib/handoff-signaler');
+
+const handoffSignal = generateHandoffSignal({
+  agentType: 'gsd-executor',
+  checkpointId: result.checkpoint_id,
+  workSummary: 'Completed HANDOFF return instructions documentation',
+  completedTasks: [
+    { description: 'Add HANDOFF return instructions', commit: 'ec3ea42' }
+  ],
+  currentTask: { plan: '04', task: 2, status: 'pending' },
+  pendingTasks: ['Add handoff flow documentation', 'Add troubleshooting section'],
+  contextForResume: {
+    phase: '04',
+    plan: '04',
+    current_task: 2,
+    completed_tasks: [1],
+    commits: ['ec3ea42']
+  },
+  decisionsMade: ['Add <handoff_return> section to execute-plan.md'],
+  filesModified: ['get-shit-done/workflows/execute-plan.md']
+});
+// Returns formatted markdown with ## HANDOFF header
+```
+
+**Step 4: Orchestrator detects and parses HANDOFF**
+```javascript
+// In execute-phase.md orchestrator workflow
+const { parseHandoffSignal } = require('/home/feanor/Projects/get-shit-done/get-shit-done/lib/handoff-signaler');
+
+const agentResponse = await agentTask; // Wait for agent completion
+
+if (agentResponse && agentResponse.includes('## HANDOFF')) {
+  const handoff = parseHandoffSignal(agentResponse);
+  if (!handoff) {
+    console.error('[orchestrator] HANDOFF signal detected but parsing failed');
+    return null;
+  }
+  // handoff contains: { agentType, checkpointId, workSummary, ... }
+  return handoff;
+}
+```
+
+**Step 5: Orchestrator spawns continuation with --resume-checkpoint**
+```bash
+# Load checkpoint context via init command
+INIT=$(node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js init execute-phase "04" \
+  --resume-checkpoint "${checkpointId}" --include state)
+
+# Parse checkpoint_data from JSON
+CHECKPOINT_DATA=$(echo "$INIT" | jq -r '.checkpoint_data')
+```
+
+```javascript
+// Spawn fresh agent with continuation prompt
+Task(
+  subagent_type="gsd-executor",
+  model=executor_model,
+  prompt=generateContinuationPrompt(handoff)
+)
+```
+
+**Step 6: Continuation agent loads checkpoint and resumes**
+```javascript
+// Continuation agent loads checkpoint
+const checkpointData = loadCheckpoint(checkpointId);
+
+// Skips completed tasks, starts from current_task
+const { current_task, completed_tasks, commits } = checkpointData;
+
+// Continues execution with fresh 200K context
+// Applies same deviation rules
+// Writes next checkpoint when approaching 50% context again
+```
+
+### Generation Tracking and Limits
+
+To prevent infinite handoff loops, track generations:
+
+| Agent Type | Max Generations | Rationale |
+|------------|----------------|-----------|
+| Executor (gsd-executor) | 5 | Long-running plans may need multiple handoffs |
+| Planner (gsd-planner) | 3 | Planning is less token-intensive |
+| Researcher (gsd-phase-researcher) | 3 | Research documents are concise |
+| Verifier (gsd-verifier) | 2 | Verification is focused |
+
+**Implementation:**
+```javascript
+// In orchestrator state tracking
+const handoffGenerations = new Map(); // checkpointId -> generation count
+
+function canContinueHandoff(checkpointId) {
+  const generation = handoffGenerations.get(checkpointId) || 0;
+  const maxGenerations = getMaxGenerations(agentType);
+  return generation < maxGenerations;
+}
+
+function incrementHandoffGeneration(checkpointId) {
+  const current = handoffGenerations.get(checkpointId) || 0;
+  handoffGenerations.set(checkpointId, current + 1);
+}
+```
+
+### Troubleshooting
+
+**Problem: Agent not returning HANDOFF before token limit**
+
+Symptoms:
+- Agent hits 200K context and crashes
+- No HANDOFF signal in agent response
+- Continuation never spawned
+
+Solutions:
+1. Verify agent is calling `shouldCheckpoint()` before expensive operations
+2. Check CHECKPOINT_THRESHOLD (85K) is configured correctly in token-counter.js
+3. Ensure agent has access to checkpoint-writer and handoff-signaler modules
+4. Review agent execution context for token budget monitoring code
+
+Verification:
+```bash
+# Check if checkpoint was written
+node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js checkpoint list --agent "$AGENT_ID"
+
+# Check for HANDOFF header in agent response logs
+grep "## HANDOFF" /path/to/agent/logs
+```
+
+**Problem: Orchestrator not detecting HANDOFF signal**
+
+Symptoms:
+- Agent returns HANDOFF but orchestrator continues normally
+- No continuation agent spawned
+- Work appears incomplete
+
+Solutions:
+1. Verify orchestrator checks for `## HANDOFF` header after agent completion
+2. Confirm `parseHandoffSignal()` is called on agent response
+3. Check for errors in orchestrator logs related to handoff parsing
+4. Ensure HANDOFF signal format matches expected structure
+
+Verification:
+```javascript
+// Test parseHandoffSignal with sample signal
+const { parseHandoffSignal } = require('/home/feanor/Projects/get-shit-done/get-shit-done/lib/handoff-signaler');
+const sampleSignal = `## HANDOFF\n\n**Agent:** gsd-executor\n**Checkpoint ID:** test-uuid\n...`;
+const parsed = parseHandoffSignal(sampleSignal);
+console.log(parsed); // Should return object with agentType, checkpointId, etc.
+```
+
+**Problem: Continuation agent failing to load checkpoint**
+
+Symptoms:
+- Continuation agent spawned but reports "checkpoint not found"
+- Agent cannot resume from previous state
+- Work repeats from beginning
+
+Solutions:
+1. Verify checkpoint_id exists in database before spawning continuation
+2. Check `--resume-checkpoint` flag is passed to init command
+3. Ensure checkpoint_data is included in init JSON response
+4. Validate database connection and agent_handoffs table exists
+
+Verification:
+```bash
+# Load checkpoint directly
+node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js checkpoint load \
+  --checkpoint-id "$CHECKPOINT_ID"
+
+# Verify checkpoint in database
+node -e "
+const db = require('/home/feanor/Projects/get-shit-done/get-shit-done/lib/database').initDatabase(process.cwd());
+const row = db.prepare('SELECT * FROM agent_handoffs WHERE checkpoint_id = ?').get('$CHECKPOINT_ID');
+console.log(row || 'Not found');
+"
+```
+
+**Problem: Infinite handoff loops**
+
+Symptoms:
+- Agent hands off, continuation immediately hands off again
+- Multiple spawns within seconds
+- Token waste without progress
+
+Solutions:
+1. Implement generation tracking (see above)
+2. Stop after max generations (5 for executors, 3 for planners)
+3. Require user approval for continued handoffs beyond limit
+4. Check if checkpoint token_count already exceeds threshold
+
+Verification:
+```bash
+# Check handoff generation count
+node -e "
+const generations = ${HANDOFF_GENERATIONS};
+const checkpointId = '$CHECKPOINT_ID';
+const count = generations.get(checkpointId) || 0;
+console.log(\`Generation: \${count}/Max: 5\`);
+if (count >= 5) console.error('Max generations exceeded!');
+"
+```
+
+**Problem: Lost context across handoff**
+
+Symptoms:
+- Continuation agent asks questions already answered
+- Work repeats instead of continuing
+- Decisions from previous batch lost
+
+Solutions:
+1. Ensure checkpoint includes all context_for_resume fields
+2. Verify continuation prompt includes checkpoint data
+3. Check that decisions_made and files_modified are preserved
+4. Confirm agent loads checkpoint before resuming work
+
+Verification:
+```javascript
+// Verify checkpoint context completeness
+const checkpoint = await loadCheckpoint(checkpointId);
+const requiredFields = ['work_summary', 'pending_tasks', 'context_for_resume', 'decisions_made', 'files_modified'];
+const missing = requiredFields.filter(field => !checkpoint[field]);
+if (missing.length > 0) {
+  console.error('Missing checkpoint fields:', missing);
+}
+```
+
+</handoff_flow>
+
 <failure_handling>
 - **classifyHandoffIfNeeded false failure:** Agent reports "failed" but error is `classifyHandoffIfNeeded is not defined` → Claude Code bug, not GSD. Spot-check (SUMMARY exists, commits present) → if pass, treat as success
 - **Agent fails mid-plan:** Missing SUMMARY.md → report, ask user how to proceed
