@@ -174,8 +174,8 @@ async function writeCheckpoint(cwd, checkpointData) {
           checkpointed_at, work_summary, pending_tasks, context_for_resume,
           decisions_made, files_modified, token_count, status,
           resumed_at, resumed_by_agent_id, last_error, failed_step, retry_count,
-          thread_id, parent_checkpoint_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          thread_id, parent_checkpoint_id, self_check
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
 
       insertHandoff.run(
@@ -198,7 +198,8 @@ async function writeCheckpoint(cwd, checkpointData) {
         checkpoint.failed_step || null,
         checkpoint.retry_count || null,
         checkpoint.thread_id || null,
-        checkpoint.parent_checkpoint_id || null
+        checkpoint.parent_checkpoint_id || null,
+        JSON.stringify(selfCheckData) || null  // Persist self_check data
       );
 
       // Upsert into agent_sessions
