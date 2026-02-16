@@ -507,6 +507,98 @@ const result = resumeFromApproval(cwd, approval.threadId, approval.approvalId, u
 Continuation agent receives approval context and continues from checkpoint.
 </approval_workflow>
 
+<checkpoint_verification>
+
+## Checkpoint Verification for Planning Context
+
+When loading planning checkpoints for resumption (e.g., after approval or handoff), verify the checkpoint state to ensure planning decisions and context files are still valid.
+
+### When Planning Agents Use Verification
+
+Planning checkpoints should be verified when:
+1. **After approval workflow** - Resume planner with user's decision
+2. **After revision handoff** - Continue revision with issue context
+3. **When spawning continuation planner** - Ensure planning context is current
+
+### Verification for Planning
+
+Planning checkpoints typically include:
+- **Decisions made** - Planning choices that may reference CONTEXT.md decisions
+- **Context files** - CONTEXT.md, ROADMAP.md, STATE.md content
+- **Partial plans** - PLAN.md files being drafted
+
+State drift in planning context can lead to:
+- Plans based on outdated user decisions
+- Planning conflicts with current CONTEXT.md
+- Lost work if files were modified externally
+
+### Verification Pattern
+
+```javascript
+const { loadCheckpoint, CheckpointVerificationError } = require('../get-shit-done/lib/checkpoint-loader');
+
+async function resumePlanningAgent(checkpointId) {
+  try {
+    // Verify planning checkpoint before resuming
+    const checkpoint = await loadCheckpoint(cwd, checkpointId);
+
+    // State verified - safe to resume planner
+    return spawnPlannerContinuation(checkpoint);
+  } catch (err) {
+    if (err.name === 'CheckpointVerificationError') {
+      console.error('Planning checkpoint state drift detected:');
+      console.error('  Files changed:', err.mismatches.filter(m => m.type === 'file').length);
+      console.error('  Git state changed:', err.mismatches.some(m => m.type === 'git'));
+
+      // Planning-specific handling:
+      // - If CONTEXT.md changed: Re-run planner from scratch with new context
+      // - If partial plan files changed: May need manual merge
+      // - If git state drifted: Check for conflicting commits
+
+      throw new Error(`Cannot resume planning: ${err.message}`);
+    }
+    throw err;
+  }
+}
+```
+
+### Planning-Specific Error Messages
+
+When verification fails during planning:
+
+```javascript
+// Example: CONTEXT.md changed since checkpoint
+if (mismatch.type === 'file' && mismatch.path.includes('CONTEXT.md')) {
+  console.error('CONTEXT.md has changed since planning checkpoint was created.');
+  console.error('Planning decisions may be based on outdated user input.');
+  console.error('Options:');
+  console.error('  1. Re-run /gsd:plan-phase with current CONTEXT.md');
+  console.error('  2. Review and merge changes manually');
+  console.error('  3. Repair checkpoint if changes are compatible');
+}
+```
+
+### CLI for Planning Checkpoints
+
+```bash
+# Verify planning checkpoint
+node /home/feanor/Projects/get-shit-done/bin/gsd-tools.js checkpoint verify <checkpoint-id>
+
+# List planning checkpoints with status
+node /home/feanor/Projects/get-shit-done/bin/gsd-tools.js checkpoint list-status --agent-id <planner-agent-id>
+
+# Repair if changes are acceptable
+GSD_AUTO_REPAIR=1 node /home/feanor/Projects/get-shit-done/bin/gsd-tools.js checkpoint repair <checkpoint-id>
+```
+
+### loadCheckpoint vs loadCheckpointRaw
+
+For planning workflows:
+- **loadCheckpoint** (with verification): Use when resuming planner after user action
+- **loadCheckpointRaw**: Use when inspecting checkpoint for diagnostic purposes
+
+</checkpoint_verification>
+
 <offer_next>
 Output this markdown directly (not as a code block):
 

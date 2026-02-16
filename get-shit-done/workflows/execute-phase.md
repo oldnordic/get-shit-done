@@ -745,6 +745,145 @@ if (missing.length > 0) {
 
 </handoff_flow>
 
+<checkpoint_verification>
+
+## Checkpoint Verification on Resume
+
+When loading a checkpoint for resumption, the checkpoint state should be verified against filesystem and git reality to prevent resuming from stale state.
+
+### When to Verify
+
+Checkpoint verification should occur:
+1. **Before spawning continuation agent** - Verify checkpoint state is still valid
+2. **After loading checkpoint in continuation agent** - Confirm state matches reality
+3. **Before resuming work** - Ensure no drift has occurred
+
+### Verification API
+
+Use the `loadCheckpoint` function from checkpoint-loader module:
+
+```javascript
+const { loadCheckpoint } = require('/home/feanor/Projects/get-shit-done/get-shit-done/lib/checkpoint-loader');
+
+// Load with verification (default)
+const checkpoint = await loadCheckpoint(process.cwd(), checkpointId, { verify: true });
+```
+
+### Verification Behavior
+
+**When `verify: true` (default):**
+- Verifies file hashes match those captured at checkpoint write time
+- Verifies git state (commit hash, branch, working tree status)
+- Throws `CheckpointVerificationError` if mismatches detected
+- Returns checkpoint with warnings if non-critical issues found
+
+**When `verify: false`:**
+- Loads checkpoint without state verification
+- Use only when repair is needed or state drift is acceptable
+
+### Verification Error Handling
+
+When verification fails, the error contains diagnostic information:
+
+```javascript
+try {
+  const checkpoint = await loadCheckpoint(cwd, checkpointId, { verify: true });
+} catch (err) {
+  if (err.name === 'CheckpointVerificationError') {
+    console.error('Checkpoint verification failed:');
+    console.error('  Checkpoint ID:', err.checkpointId);
+    console.error('  Mismatches:', err.mismatches.length);
+
+    // Each mismatch includes:
+    // - type: 'file' | 'git'
+    // - path: affected file path
+    // - expected: claimed state
+    // - actual: current state
+    // - message: description of mismatch
+
+    // Options:
+    // 1. Repair checkpoint with current state
+    // 2. Create new checkpoint from current state
+    // 3. Abort and investigate state drift
+  }
+}
+```
+
+### Repair Workflow
+
+If state drift is acceptable and checkpoint should be updated:
+
+```bash
+# View verification errors
+node /home/feanor/Projects/get-shit-done/bin/gsd-tools.js checkpoint verify <checkpoint-id>
+
+# Repair checkpoint with current state (requires GSD_AUTO_REPAIR=1)
+GSD_AUTO_REPAIR=1 node /home/feanor/Projects/get-shit-done/bin/gsd-tools.js checkpoint repair <checkpoint-id>
+```
+
+**Repair workflow:**
+1. Verify checkpoint to see what changed
+2. If changes are acceptable, run repair command
+3. Repair updates `self_check` with current file and git state
+4. Checkpoint can then be used for resumption
+
+### CLI Commands
+
+**Verify checkpoint:**
+```bash
+node /home/feanor/Projects/get-shit-done/bin/gsd-tools.js checkpoint verify <checkpoint-id> [--raw]
+```
+
+**List checkpoints with verification status:**
+```bash
+node /home/feanor/Projects/get-shit-done/bin/gsd-tools.js checkpoint list-status [--agent-id X] [--thread-id Y] [--status Z] [--raw]
+```
+
+**Repair checkpoint:**
+```bash
+node /home/feanor/Projects/get-shit-done/bin/gsd-tools.js checkpoint repair <checkpoint-id> [--raw]
+```
+
+### loadCheckpoint vs loadCheckpointRaw
+
+- **loadCheckpoint**: Loads with verification (default `verify: true`). Throws on state drift.
+- **loadCheckpointRaw**: Loads without verification. Returns checkpoint even if state drifted.
+
+Use `loadCheckpointRaw` when:
+- You need to inspect checkpoint despite verification failures
+- You're implementing repair workflow
+- State drift is expected and acceptable
+
+### Integration Example
+
+```javascript
+// In orchestrator, before spawning continuation
+const { loadCheckpoint, CheckpointVerificationError } = require('../lib/checkpoint-loader');
+
+async function resumeFromCheckpoint(checkpointId) {
+  try {
+    // Verify state before spawning continuation
+    const checkpoint = await loadCheckpoint(cwd, checkpointId);
+
+    // State verified - spawn continuation
+    return spawnContinuationAgent(checkpoint);
+  } catch (err) {
+    if (err.name === 'CheckpointVerificationError') {
+      // State drift detected - handle appropriately
+      console.error('Cannot resume: checkpoint state does not match reality');
+      console.error('Mismatches:', err.mismatches);
+      console.error('Suggestions:', err.repairSuggestions);
+
+      // Options: repair, create new checkpoint, or abort
+      throw new Error(`Checkpoint verification failed: ${err.message}`);
+    }
+    throw err;
+  }
+}
+```
+
+</checkpoint_verification>
+
 <failure_handling>
 - **classifyHandoffIfNeeded false failure:** Agent reports "failed" but error is `classifyHandoffIfNeeded is not defined` → Claude Code bug, not GSD. Spot-check (SUMMARY exists, commits present) → if pass, treat as success
 - **Agent fails mid-plan:** Missing SUMMARY.md → report, ask user how to proceed
