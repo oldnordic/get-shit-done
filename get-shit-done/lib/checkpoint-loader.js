@@ -3,7 +3,8 @@
  *
  * Provides checkpoint loading with state verification and drift detection.
  * Ensures checkpoint claims accurately reflect filesystem and git reality
- * before allowing agent resumption.
+ * before allowing agent resumption. Includes time travel functions for
+ * checkpoint timeline queries and ancestor/descendant traversal.
  *
  * Key features:
  * - parseCheckpoint(): Parse JSON columns from database row
@@ -12,6 +13,10 @@
  * - loadCheckpoint(): Load checkpoint with optional verification
  * - repairCheckpoint(): Update checkpoint with current state
  * - listCheckpoints(): List checkpoints with verification status
+ * - getCheckpointTimeline(): Get chronological checkpoint list for a thread
+ * - getCheckpointAncestors(): Find all parent checkpoints via parent chain
+ * - getCheckpointDescendants(): Find all child checkpoints
+ * - getCheckpointWithContext(): Get checkpoint with ancestors and descendants
  *
  * @module get-shit-done/lib/checkpoint-loader
  */
@@ -455,6 +460,231 @@ async function listCheckpoints(cwd, filters = {}) {
   }
 }
 
+/**
+ * Get checkpoint timeline for a thread
+ *
+ * Returns all checkpoints for a thread in chronological order with commit hashes.
+ * Useful for visualizing the full history of work in a thread.
+ *
+ * @param {string} cwd - Current working directory
+ * @param {string} threadId - Thread UUID
+ * @returns {Promise<Array<Object>>} Array of checkpoint objects with commit_hash
+ * @throws {Error} If database query fails
+ *
+ * @example
+ * const timeline = await getCheckpointTimeline(process.cwd(), threadId);
+ * timeline.forEach(cp => {
+ *   console.log(`${cp.checkpointed_at}: ${cp.work_summary}`);
+ *   console.log(`  Commit: ${cp.commit_hash?.slice(0, 8) || 'N/A'}`);
+ * });
+ */
+async function getCheckpointTimeline(cwd, threadId) {
+  const db = initDatabase(cwd);
+
+  try {
+    const stmt = db.prepare(`
+      SELECT checkpoint_id, agent_id, agent_type, phase, plan,
+             checkpointed_at, work_summary, pending_tasks,
+             context_for_resume, self_check, status, token_count
+      FROM agent_handoffs
+      WHERE thread_id = ?
+      ORDER BY checkpointed_at ASC
+    `);
+
+    const rows = stmt.all(threadId);
+
+    return rows.map((row) => {
+      const parsed = parseCheckpoint(row);
+
+      // Extract commit_hash from self_check.git if available
+      if (parsed.self_check && parsed.self_check.git) {
+        parsed.commit_hash = parsed.self_check.git.commit_hash;
+      }
+
+      return parsed;
+    });
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Get checkpoint ancestors via parent chain
+ *
+ * Recursively finds all parent checkpoints by following parent_checkpoint_id.
+ * Returns array ordered from oldest to newest (root ancestor first).
+ *
+ * @param {string} cwd - Current working directory
+ * @param {string} checkpointId - Checkpoint UUID
+ * @returns {Promise<Array<Object>>} Array of ancestor checkpoint objects
+ * @throws {Error} If checkpoint not found
+ *
+ * @example
+ * const ancestors = await getCheckpointAncestors(process.cwd(), checkpointId);
+ * console.log(`Has ${ancestors.length} ancestors`);
+ * ancestors.forEach(anc => console.log(`  - ${anc.checkpoint_id.slice(0, 8)}`));
+ */
+async function getCheckpointAncestors(cwd, checkpointId) {
+  const db = initDatabase(cwd);
+
+  try {
+    const ancestors = [];
+    let currentId = checkpointId;
+
+    while (currentId) {
+      const stmt = db.prepare(`
+        SELECT checkpoint_id, agent_id, agent_type, phase, plan,
+               checkpointed_at, work_summary, pending_tasks,
+               context_for_resume, self_check, parent_checkpoint_id
+        FROM agent_handoffs
+        WHERE checkpoint_id = ?
+      `);
+
+      const row = stmt.get(currentId);
+
+      if (!row) {
+        throw new Error(`Checkpoint not found: ${currentId}`);
+      }
+
+      // Don't include the starting checkpoint in ancestors
+      if (row.checkpoint_id !== checkpointId) {
+        const parsed = parseCheckpoint(row);
+
+        // Extract commit_hash from self_check.git if available
+        if (parsed.self_check && parsed.self_check.git) {
+          parsed.commit_hash = parsed.self_check.git.commit_hash;
+        }
+
+        ancestors.unshift(parsed); // Add to beginning to maintain order
+      }
+
+      currentId = row.parent_checkpoint_id;
+    }
+
+    return ancestors;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Get checkpoint descendants
+ *
+ * Recursively finds all child checkpoints by searching for checkpoints
+ * where parent_checkpoint_id matches. Returns array ordered oldest to newest.
+ *
+ * @param {string} cwd - Current working directory
+ * @param {string} checkpointId - Parent checkpoint UUID
+ * @returns {Promise<Array<Object>>} Array of descendant checkpoint objects
+ *
+ * @example
+ * const descendants = await getCheckpointDescendants(process.cwd(), checkpointId);
+ * console.log(`Has ${descendants.length} descendants`);
+ * descendants.forEach(desc => console.log(`  - ${desc.checkpoint_id.slice(0, 8)}`));
+ */
+async function getCheckpointDescendants(cwd, checkpointId) {
+  const db = initDatabase(cwd);
+
+  try {
+    const descendants = [];
+    const toProcess = [checkpointId];
+    const seen = new Set([checkpointId]);
+
+    while (toProcess.length > 0) {
+      const currentId = toProcess.shift();
+
+      const stmt = db.prepare(`
+        SELECT checkpoint_id, agent_id, agent_type, phase, plan,
+               checkpointed_at, work_summary, pending_tasks,
+               context_for_resume, self_check, parent_checkpoint_id
+        FROM agent_handoffs
+        WHERE parent_checkpoint_id = ?
+        ORDER BY checkpointed_at ASC
+      `);
+
+      const rows = stmt.all(currentId);
+
+      for (const row of rows) {
+        if (!seen.has(row.checkpoint_id)) {
+          seen.add(row.checkpoint_id);
+          toProcess.push(row.checkpoint_id);
+
+          const parsed = parseCheckpoint(row);
+
+          // Extract commit_hash from self_check.git if available
+          if (parsed.self_check && parsed.self_check.git) {
+            parsed.commit_hash = parsed.self_check.git.commit_hash;
+          }
+
+          descendants.push(parsed);
+        }
+      }
+    }
+
+    return descendants;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Get checkpoint with ancestors and descendants
+ *
+ * Returns the checkpoint with its full context including parent chain
+ * and all descendant checkpoints. Useful for timeline visualization.
+ *
+ * @param {string} cwd - Current working directory
+ * @param {string} checkpointId - Checkpoint UUID
+ * @returns {Promise<Object>} Checkpoint with ancestors and descendants arrays
+ * @throws {Error} If checkpoint not found
+ *
+ * @example
+ * const context = await getCheckpointWithContext(process.cwd(), checkpointId);
+ * console.log(`Checkpoint: ${context.checkpoint.checkpoint_id.slice(0, 8)}`);
+ * console.log(`Ancestors: ${context.ancestors.length}`);
+ * console.log(`Descendants: ${context.descendants.length}`);
+ */
+async function getCheckpointWithContext(cwd, checkpointId) {
+  // Load the target checkpoint
+  const checkpoint = await loadCheckpointRaw(cwd, checkpointId);
+
+  if (!checkpoint) {
+    throw new Error(`Checkpoint not found: ${checkpointId}`);
+  }
+
+  // Extract commit_hash from self_check.git if available
+  if (checkpoint.self_check && checkpoint.self_check.git) {
+    checkpoint.commit_hash = checkpoint.self_check.git.commit_hash;
+  }
+
+  // Get ancestors (parent chain)
+  let ancestors = [];
+  if (checkpoint.parent_checkpoint_id) {
+    // Get the thread_id for filtering ancestors
+    const db = initDatabase(cwd);
+    try {
+      const stmt = db.prepare('SELECT thread_id FROM agent_handoffs WHERE checkpoint_id = ?');
+      const row = stmt.get(checkpointId);
+      const threadId = row ? row.thread_id : null;
+      db.close();
+
+      // Get all ancestors by walking up the parent chain
+      ancestors = await getCheckpointAncestors(cwd, checkpointId);
+    } finally {
+      if (db.open) db.close();
+    }
+  }
+
+  // Get descendants
+  const descendants = await getCheckpointDescendants(cwd, checkpointId);
+
+  return {
+    checkpoint,
+    ancestors,
+    descendants
+  };
+}
+
 module.exports = {
   // Error class
   CheckpointVerificationError,
@@ -469,5 +699,11 @@ module.exports = {
   repairCheckpoint,
 
   // List functions
-  listCheckpoints
+  listCheckpoints,
+
+  // Time travel functions
+  getCheckpointTimeline,
+  getCheckpointAncestors,
+  getCheckpointDescendants,
+  getCheckpointWithContext
 };
