@@ -4989,6 +4989,177 @@ function cmdThreadNarrative(cwd, threadId, raw) {
   output(narrative, raw);
 }
 
+// ─── Approval Operations ───────────────────────────────────────────────────────
+
+/**
+ * List approvals for a thread
+ *
+ * Usage: gsd-tools approval list <thread-id> [--status <status>]
+ */
+function cmdApprovalList(cwd, threadId, options, raw) {
+  if (!threadId) {
+    error('thread-id required');
+  }
+
+  const approvals = threadManager.listApprovals(cwd, threadId, options);
+  output(approvals, raw);
+}
+
+/**
+ * Get approval details
+ *
+ * Usage: gsd-tools approval status <approval-id>
+ */
+function cmdApprovalStatus(cwd, approvalId, raw) {
+  if (!approvalId) {
+    error('approval-id required');
+  }
+
+  const db = initDatabase(cwd);
+
+  try {
+    const selectApproval = db.prepare(`
+      SELECT * FROM thread_approvals WHERE approval_id = ?
+    `);
+
+    const row = selectApproval.get(approvalId);
+
+    if (!row) {
+      output({ error: 'Approval not found', approval_id: approvalId }, raw);
+      return;
+    }
+
+    // Parse context_data
+    let contextData = {};
+    try {
+      contextData = JSON.parse(row.context_data || '{}');
+    } catch {
+      contextData = {};
+    }
+
+    // Get related thread info
+    const thread = threadManager.getThread(cwd, row.thread_id);
+
+    const result = {
+      approval_id: row.approval_id,
+      thread_id: row.thread_id,
+      checkpoint_id: row.checkpoint_id,
+      approval_type: row.approval_type,
+      context: contextData,
+      created_at: row.created_at,
+      status: row.status,
+      user_response: row.user_response,
+      approved_at: row.approved_at,
+      thread: thread ? {
+        thread_id: thread.thread_id,
+        phase: thread.phase_number,
+        phase_name: thread.phase_name,
+        status: thread.status
+      } : null
+    };
+
+    output(result, raw);
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Approve an approval request and resume thread
+ *
+ * Usage: gsd-tools approval approve <approval-id> [--response <response>]
+ */
+function cmdApprovalApprove(cwd, approvalId, userResponse, raw) {
+  if (!approvalId) {
+    error('approval-id required');
+  }
+
+  const db = initDatabase(cwd);
+
+  try {
+    // Get approval to extract thread_id
+    const selectApproval = db.prepare(`
+      SELECT * FROM thread_approvals WHERE approval_id = ?
+    `);
+
+    const row = selectApproval.get(approvalId);
+
+    if (!row) {
+      output({ error: 'Approval not found', approval_id: approvalId }, raw);
+      return;
+    }
+
+    if (row.status !== 'pending') {
+      output({ error: 'Approval not pending', approval_id: approvalId, current_status: row.status }, raw);
+      return;
+    }
+
+    // Default response if not provided
+    const response = userResponse || 'approved';
+
+    // Process approval using thread manager
+    const result = threadManager.resumeFromApproval(cwd, row.thread_id, approvalId, response);
+
+    output({
+      message: 'Approval processed',
+      approval_id: result.approval_id,
+      thread_id: result.thread_id,
+      user_response: result.user_response,
+      approved_at: result.approved_at
+    }, raw);
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * List pending approvals
+ *
+ * Usage: gsd-tools approval pending [--thread <thread-id>]
+ */
+function cmdApprovalPending(cwd, threadId, raw) {
+  const db = initDatabase(cwd);
+
+  try {
+    let query = 'SELECT * FROM thread_approvals WHERE status = ?';
+    const params = [threadManager.ApprovalStatus.PENDING];
+
+    if (threadId) {
+      query += ' AND thread_id = ?';
+      params.push(threadId);
+    }
+
+    query += ' ORDER BY created_at DESC';
+
+    const selectApprovals = db.prepare(query);
+    const rows = selectApprovals.all(...params);
+
+    // Parse context_data for each row
+    const approvals = rows.map(row => {
+      let contextData = {};
+      try {
+        contextData = JSON.parse(row.context_data || '{}');
+      } catch {
+        contextData = {};
+      }
+
+      return {
+        approval_id: row.approval_id,
+        thread_id: row.thread_id,
+        checkpoint_id: row.checkpoint_id,
+        approval_type: row.approval_type,
+        context: contextData,
+        created_at: row.created_at,
+        status: row.status
+      };
+    });
+
+    output(approvals, raw);
+  } finally {
+    db.close();
+  }
+}
+
 // ─── CLI Router ───────────────────────────────────────────────────────────────
 
 async function main() {
@@ -5001,7 +5172,7 @@ async function main() {
   const cwd = process.cwd();
 
   if (!command) {
-    error('Usage: gsd-tools <command> [args] [--raw]\nCommands: state, checkpoint, handoff, resolve-model, find-phase, commit, verify-summary, verify, frontmatter, template, generate-slug, current-timestamp, list-todos, verify-path-exists, config-ensure-section, init');
+    error('Usage: gsd-tools <command> [args] [--raw]\nCommands: state, checkpoint, handoff, resolve-model, find-phase, commit, verify-summary, verify, frontmatter, template, generate-slug, current-timestamp, list-todos, verify-path-exists, config-ensure-section, init, thread, approval');
   }
 
   switch (command) {
@@ -5471,6 +5642,35 @@ async function main() {
         cmdThreadNarrative(cwd, threadId, raw);
       } else {
         error('Unknown thread subcommand. Available: create, list, status, checkpoints, narrative');
+      }
+      break;
+    }
+
+    case 'approval': {
+      const subcommand = args[1];
+      if (subcommand === 'list') {
+        const threadId = args[2];
+        const statusIdx = args.indexOf('--status');
+        const options = {
+          status: statusIdx !== -1 ? args[statusIdx + 1] : undefined
+        };
+        cmdApprovalList(cwd, threadId, options, raw);
+      } else if (subcommand === 'status') {
+        const approvalId = args[2];
+        if (!approvalId) error('approval-id required');
+        cmdApprovalStatus(cwd, approvalId, raw);
+      } else if (subcommand === 'approve') {
+        const approvalId = args[2];
+        if (!approvalId) error('approval-id required');
+        const responseIdx = args.indexOf('--response');
+        const userResponse = responseIdx !== -1 ? args[responseIdx + 1] : 'approved';
+        cmdApprovalApprove(cwd, approvalId, userResponse, raw);
+      } else if (subcommand === 'pending') {
+        const threadIdx = args.indexOf('--thread');
+        const threadId = threadIdx !== -1 ? args[threadIdx + 1] : null;
+        cmdApprovalPending(cwd, threadId, raw);
+      } else {
+        error('Unknown approval subcommand. Available: list, status, approve, pending');
       }
       break;
     }
