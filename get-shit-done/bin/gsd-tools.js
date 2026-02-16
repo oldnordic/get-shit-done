@@ -3463,6 +3463,361 @@ function cmdProgressRender(cwd, format, raw) {
   }
 }
 
+// ─── Progress Tracking Commands ────────────────────────────────────────────────
+
+/**
+ * Initialize progress database for a project
+ */
+function cmdProgressInit(cwd, raw) {
+  const { initProgressDatabase } = require('../lib/progress/storage.js');
+  const db = initProgressDatabase(cwd);
+  const { getDatabasePath } = require('../lib/progress/storage.js');
+  output({
+    initialized: true,
+    database: getDatabasePath()
+  }, raw, 'Progress database initialized');
+}
+
+/**
+ * Start tracking a task
+ */
+function cmdProgressStart(cwd, phase, plan, taskName, metadataStr, raw) {
+  if (!phase || !plan || !taskName) {
+    error('Usage: progress start <phase> <plan> <task_name> [--agent-id id] [--checkpoint-id id]');
+  }
+
+  const { initProgressDatabase, closeProgressDatabase } = require('../lib/progress/storage.js');
+  const { trackTaskStart } = require('../lib/progress/service.js');
+
+  initProgressDatabase(cwd);
+
+  // Parse metadata
+  const metadata = {};
+  if (metadataStr) {
+    metadataStr.split(' ').forEach(pair => {
+      const [key, value] = pair.split('=');
+      if (key && value) {
+        metadata[key.replace(/-/g, '_')] = value;
+      }
+    });
+  }
+
+  const task = trackTaskStart(phase, plan, taskName, metadata);
+  closeProgressDatabase();
+
+  output({
+    started: true,
+    task_id: task.id,
+    phase,
+    plan,
+    task_name: taskName,
+    status: task.status,
+    started_at: task.started_at
+  }, raw, `Task started: ${taskName}`);
+}
+
+/**
+ * Mark a task as complete
+ */
+function cmdProgressComplete(cwd, phase, plan, taskName, tokensStr, raw) {
+  if (!phase || !plan || !taskName) {
+    error('Usage: progress complete <phase> <plan> <task_name> [--tokens N]');
+  }
+
+  const { initProgressDatabase, closeProgressDatabase } = require('../lib/progress/storage.js');
+  const { trackTaskComplete } = require('../lib/progress/service.js');
+
+  initProgressDatabase(cwd);
+
+  const metadata = {};
+  if (tokensStr) {
+    const match = tokensStr.match(/(\d+)/);
+    if (match) {
+      metadata.token_count = parseInt(match[1], 10);
+    }
+  }
+
+  const task = trackTaskComplete(phase, plan, taskName, metadata);
+  closeProgressDatabase();
+
+  output({
+    completed: true,
+    task_id: task.id,
+    phase,
+    plan,
+    task_name: taskName,
+    status: task.status,
+    completed_at: task.completed_at,
+    token_count: task.token_count
+  }, raw, `Task completed: ${taskName}`);
+}
+
+/**
+ * Mark a task as failed
+ */
+function cmdProgressFail(cwd, phase, plan, taskName, errorMessage, raw) {
+  if (!phase || !plan || !taskName) {
+    error('Usage: progress fail <phase> <plan> <task_name> <error_message>');
+  }
+
+  const { initProgressDatabase, closeProgressDatabase } = require('../lib/progress/storage.js');
+  const { trackTaskFailure } = require('../lib/progress/service.js');
+
+  initProgressDatabase(cwd);
+  const task = trackTaskFailure(phase, plan, taskName, errorMessage || 'Unknown error');
+  closeProgressDatabase();
+
+  output({
+    failed: true,
+    task_id: task.id,
+    phase,
+    plan,
+    task_name: taskName,
+    status: task.status,
+    error_message: task.error_message,
+    retry_count: task.retry_count
+  }, raw, `Task failed: ${taskName}`);
+}
+
+/**
+ * Mark a task as blocked
+ */
+function cmdProgressBlock(cwd, phase, plan, taskName, reason, raw) {
+  if (!phase || !plan || !taskName) {
+    error('Usage: progress block <phase> <plan> <task_name> <reason>');
+  }
+
+  const { initProgressDatabase, closeProgressDatabase } = require('../lib/progress/storage.js');
+  const { trackTaskBlocked } = require('../lib/progress/service.js');
+
+  initProgressDatabase(cwd);
+  const task = trackTaskBlocked(phase, plan, taskName, reason || 'No reason provided');
+  closeProgressDatabase();
+
+  output({
+    blocked: true,
+    task_id: task.id,
+    phase,
+    plan,
+    task_name: taskName,
+    status: task.status,
+    block_reason: task.metadata.block_reason
+  }, raw, `Task blocked: ${taskName}`);
+}
+
+/**
+ * Show phase status
+ */
+function cmdProgressStatus(cwd, phase, raw) {
+  if (!phase) {
+    error('Usage: progress status <phase>');
+  }
+
+  const { initProgressDatabase, closeProgressDatabase } = require('../lib/progress/storage.js');
+  const { calculateProgress, getBlockedTasks, getFailedTasks, getPhaseSummary } = require('../lib/progress/service.js');
+  const { generateSummaryTable } = require('../lib/progress/reporter.js');
+
+  initProgressDatabase(cwd);
+
+  const summary = getPhaseSummary(phase);
+  const progress = calculateProgress(phase);
+  const blocked = getBlockedTasks(phase);
+  const failed = getFailedTasks(phase);
+
+  // Generate output before closing database
+  let outputText = '';
+  if (!raw) {
+    outputText = generateSummaryTable(phase, summary);
+
+    if (blocked.length > 0) {
+      outputText += 'Blocked Tasks:\n';
+      blocked.forEach(t => {
+        outputText += `  - ${t.task_name} [${t.plan}]: ${t.reason}\n`;
+      });
+      outputText += '\n';
+    }
+
+    if (failed.length > 0) {
+      outputText += 'Failed Tasks:\n';
+      failed.forEach(t => {
+        outputText += `  - ${t.task_name} [${t.plan}]: ${t.error_message}\n`;
+      });
+      outputText += '\n';
+    }
+  }
+
+  closeProgressDatabase();
+
+  const result = {
+    phase,
+    summary,
+    blocked_tasks: blocked,
+    failed_tasks: failed
+  };
+
+  if (raw) {
+    output(result, true);
+  } else {
+    console.log(outputText);
+  }
+}
+
+/**
+ * Generate progress report for a phase
+ */
+function cmdProgressReport(cwd, phase, raw) {
+  if (!phase) {
+    error('Usage: progress report <phase>');
+  }
+
+  const { initProgressDatabase, closeProgressDatabase } = require('../lib/progress/storage.js');
+  const { getPhaseSummary } = require('../lib/progress/service.js');
+  const { generateProgressReport } = require('../lib/progress/reporter.js');
+
+  initProgressDatabase(cwd);
+
+  if (raw) {
+    const summary = getPhaseSummary(phase);
+    output(summary, true);
+  } else {
+    console.log(generateProgressReport(phase));
+  }
+
+  closeProgressDatabase();
+}
+
+/**
+ * Export progress data as CSV
+ */
+function cmdProgressCSV(cwd, phase, raw) {
+  if (!phase) {
+    error('Usage: progress csv <phase>');
+  }
+
+  const { initProgressDatabase, closeProgressDatabase } = require('../lib/progress/storage.js');
+  const { generateCSV } = require('../lib/progress/reporter.js');
+
+  initProgressDatabase(cwd);
+  const csv = generateCSV(phase);
+  closeProgressDatabase();
+
+  if (raw) {
+    output({ csv, phase }, true);
+  } else {
+    console.log(csv);
+  }
+}
+
+/**
+ * Generate timeline visualization
+ */
+function cmdProgressTimeline(cwd, phase, raw) {
+  if (!phase) {
+    error('Usage: progress timeline <phase>');
+  }
+
+  const { initProgressDatabase, closeProgressDatabase } = require('../lib/progress/storage.js');
+  const { generateTimeline } = require('../lib/progress/reporter.js');
+
+  initProgressDatabase(cwd);
+  const timeline = generateTimeline(phase);
+  closeProgressDatabase();
+
+  if (raw) {
+    output({ phase, timeline }, true);
+  } else {
+    console.log(timeline);
+  }
+}
+
+/**
+ * List all tasks for a phase
+ */
+function cmdProgressList(cwd, phase, statusFilter, raw) {
+  if (!phase) {
+    error('Usage: progress list <phase> [status]');
+  }
+
+  const { initProgressDatabase, closeProgressDatabase } = require('../lib/progress/storage.js');
+
+  initProgressDatabase(cwd);
+
+  const options = { phase };
+  if (statusFilter) {
+    options.status = statusFilter;
+  }
+
+  const tasks = require('../lib/progress/storage.js').queryTaskProgress(options);
+  closeProgressDatabase();
+
+  if (raw) {
+    output({ phase, tasks, count: tasks.length }, true);
+  } else {
+    console.log(`\nTasks for phase ${phase}${statusFilter ? ` (${statusFilter})` : ''}:`);
+    console.log('='.repeat(60));
+    if (tasks.length === 0) {
+      console.log('No tasks found.');
+    } else {
+      tasks.forEach(task => {
+        const duration = task.started_at && task.completed_at
+          ? `${Math.round((new Date(task.completed_at) - new Date(task.started_at)) / 1000 / 60)}m`
+          : '';
+        console.log(`  ${task.task_name} [${task.plan}] - ${task.status}${duration ? ` (${duration})` : ''}`);
+        if (task.token_count > 0) {
+          console.log(`    Tokens: ${task.token_count.toLocaleString()}`);
+        }
+        if (task.error_message) {
+          console.log(`    Error: ${task.error_message}`);
+        }
+      });
+    }
+    console.log('');
+  }
+}
+
+/**
+ * Show velocity metrics
+ */
+function cmdProgressVelocity(cwd, phase, raw) {
+  if (!phase) {
+    error('Usage: progress velocity <phase>');
+  }
+
+  const { initProgressDatabase, closeProgressDatabase } = require('../lib/progress/storage.js');
+  const { getPhaseVelocity } = require('../lib/progress/service.js');
+
+  initProgressDatabase(cwd);
+  const velocity = getPhaseVelocity(phase);
+  closeProgressDatabase();
+
+  output(velocity, raw, `Velocity: ${velocity.tasks_per_minute} tasks/min`);
+}
+
+/**
+ * Delete progress data for a phase
+ */
+function cmdProgressDelete(cwd, phase, force, raw) {
+  if (!phase) {
+    error('Usage: progress delete <phase> [--force]');
+  }
+
+  if (!force) {
+    error('This will delete all progress data for phase. Use --force to confirm.');
+  }
+
+  const { initProgressDatabase, closeProgressDatabase, deleteTaskProgressByPhase } = require('../lib/progress/storage.js');
+
+  initProgressDatabase(cwd);
+  const deleted = deleteTaskProgressByPhase(phase);
+  closeProgressDatabase();
+
+  output({
+    deleted: true,
+    phase,
+    count: deleted
+  }, raw, `Deleted ${deleted} tasks from phase ${phase}`);
+}
+
 // ─── Todo Complete ────────────────────────────────────────────────────────────
 
 function cmdTodoComplete(cwd, filename, raw) {
@@ -6138,8 +6493,74 @@ async function main() {
     }
 
     case 'progress': {
-      const subcommand = args[1] || 'json';
-      cmdProgressRender(cwd, subcommand, raw);
+      const subcommand = args[1] || 'help';
+      const remainingArgs = args.slice(2);
+
+      switch (subcommand) {
+        case 'start':
+          cmdProgressStart(cwd, remainingArgs[0], remainingArgs[1], remainingArgs[2], remainingArgs.slice(3).join(' '), raw);
+          break;
+        case 'complete':
+          cmdProgressComplete(cwd, remainingArgs[0], remainingArgs[1], remainingArgs[2], remainingArgs[3], raw);
+          break;
+        case 'fail':
+          cmdProgressFail(cwd, remainingArgs[0], remainingArgs[1], remainingArgs[2], remainingArgs.slice(3).join(' '), raw);
+          break;
+        case 'block':
+          cmdProgressBlock(cwd, remainingArgs[0], remainingArgs[1], remainingArgs[2], remainingArgs.slice(3).join(' '), raw);
+          break;
+        case 'status':
+          cmdProgressStatus(cwd, remainingArgs[0], raw);
+          break;
+        case 'report':
+          cmdProgressReport(cwd, remainingArgs[0], raw);
+          break;
+        case 'csv':
+          cmdProgressCSV(cwd, remainingArgs[0], raw);
+          break;
+        case 'timeline':
+          cmdProgressTimeline(cwd, remainingArgs[0], raw);
+          break;
+        case 'list':
+          cmdProgressList(cwd, remainingArgs[0], remainingArgs[1], raw);
+          break;
+        case 'velocity':
+          cmdProgressVelocity(cwd, remainingArgs[0], raw);
+          break;
+        case 'delete':
+          cmdProgressDelete(cwd, remainingArgs[0], args.includes('--force'), raw);
+          break;
+        case 'json':
+        case 'table':
+        case 'bar':
+          // Legacy progress render commands
+          cmdProgressRender(cwd, subcommand, raw);
+          break;
+        case 'init':
+          cmdProgressInit(cwd, raw);
+          break;
+        default:
+          console.error(`Progress tracking commands:
+  progress init                                    Initialize progress database
+  progress start <phase> <plan> <task> [opts]      Start tracking a task
+  progress complete <phase> <plan> <task> [opts]   Mark task complete
+  progress fail <phase> <plan> <task> <error>      Mark task failed
+  progress block <phase> <plan> <task> <reason>    Mark task blocked
+  progress status <phase>                          Show phase status
+  progress report <phase>                          Generate detailed report
+  progress csv <phase>                             Export to CSV
+  progress timeline <phase>                        Show timeline visualization
+  progress list <phase> [status]                   List tasks
+  progress velocity <phase>                        Show velocity metrics
+  progress delete <phase> --force                  Delete phase data
+  progress [json|table|bar]                        Legacy progress render
+
+Options for start/complete:
+  --agent-id <id>     Agent ID executing the task
+  --checkpoint-id id  Checkpoint ID if resuming
+  --tokens <n>        Token count for completed task`);
+          process.exit(1);
+      }
       break;
     }
 

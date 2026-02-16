@@ -359,9 +359,13 @@ function estimateRemainingTokens(phase, stats = null) {
   }
 
   const remainingTasks = stats.total_tasks - stats.completed_tasks;
-  const avgTokensPerTask = stats.average_tokens_per_task || 1000;
+  // Use 1000 as default if average is null or 0
+  const avgTokensPerTask = (stats.average_tokens_per_task && stats.average_tokens_per_task > 0)
+    ? stats.average_tokens_per_task
+    : 1000;
 
-  return remainingTasks * avgTokensPerTask;
+  // Round to integer for cleaner display
+  return Math.round(remainingTasks * avgTokensPerTask);
 }
 
 /**

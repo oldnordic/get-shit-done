@@ -61,7 +61,15 @@ function formatTimestamp(isoString) {
  * @returns {string} Formatted number
  */
 function formatNumber(num) {
-  return num.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  // Split into integer and decimal parts
+  const parts = num.toString().split('.');
+  const integerPart = parts[0];
+  const decimalPart = parts.length > 1 ? '.' + parts[1] : '';
+
+  // Add thousand separators to integer part only
+  const formatted = integerPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+
+  return formatted + decimalPart;
 }
 
 /**
@@ -338,10 +346,13 @@ function generateTimeline(phase) {
  * Generate compact summary table
  *
  * @param {string} phase - Phase identifier
+ * @param {Object} [summary=null] - Pre-fetched phase summary (optional)
  * @returns {string} Compact table string
  */
-function generateSummaryTable(phase) {
-  const summary = service.getPhaseSummary(phase);
+function generateSummaryTable(phase, summary = null) {
+  if (!summary) {
+    summary = service.getPhaseSummary(phase);
+  }
   const byStatus = summary.tasks.by_status;
   const lines = [];
 
