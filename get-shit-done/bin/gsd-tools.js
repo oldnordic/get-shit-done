@@ -143,6 +143,23 @@
  *   handoff generate <checkpoint-id> <agent-type>  Generate HANDOFF signal
  *     [--reason <text>] [--next-agent <type>] [--work-summary <text>]
  *
+ * Maintenance Operations:
+ *   token budget <thread-id>                    Show thread token budget status
+ *   token stats                                 Show system-wide token statistics
+ *   token auto-compact <thread-id>              Trigger auto-compaction
+ *     [--force] [--dry-run]                     Force compaction, preview mode
+ *   orphan detect [--type <type>] [--thread <id>] Detect orphaned checkpoints
+ *   orphan stats                                Show orphan statistics
+ *   orphan cleanup [--older-than N] [--mark-only] Clean up orphan checkpoints
+ *     [--dry-run]                               Preview mode
+ *   orphan adopt <checkpoint-id> <thread-id>     Reassign orphan to new thread
+ *   migration find                              Find legacy agent-history.json files
+ *   migration validate <filepath>               Validate legacy file structure
+ *   migration estimate <filepath>               Estimate migration token cost
+ *   migration migrate <filepath>                Migrate legacy file to database
+ *     [--thread <id>] [--batch N] [--dry-run]   Custom thread, batch size, preview
+ *   migration auto [--confirm]                  Auto-migrate all found files
+ *
  * Compound Commands (workflow-specific initialization):
  *   init execute-phase <phase>         All context for execute-phase workflow
  *   init plan-phase <phase>            All context for plan-phase workflow
@@ -171,6 +188,9 @@ const { generateHandoffSignal, parseHandoffSignal } = require('../lib/handoff-si
 const threadManager = require('../lib/thread-manager');
 const compactor = require('../lib/checkpoint-compactor');
 const timeTravel = require('../lib/time-travel');
+const tokenBudget = require('../lib/token-budget-aware');
+const orphanDetector = require('../lib/orphan-detector');
+const migration = require('../lib/migration');
 
 // ─── Model Profile Table ─────────────────────────────────────────────────────
 
@@ -5637,6 +5657,209 @@ function cmdApprovalPending(cwd, threadId, raw) {
   }
 }
 
+// ─── Maintenance Commands ───────────────────────────────────────────────────────
+
+/**
+ * Show thread token budget status
+ *
+ * Usage: gsd-tools token budget <thread-id>
+ */
+function cmdTokenBudget(cwd, threadId, raw) {
+  if (!threadId) {
+    error('thread-id required');
+  }
+
+  try {
+    const budget = tokenBudget.getThreadTokenBudget(cwd, threadId);
+    output(budget, raw);
+  } catch (err) {
+    output({ error: err.message }, raw);
+  }
+}
+
+/**
+ * Show system-wide token statistics
+ *
+ * Usage: gsd-tools token stats
+ */
+function cmdTokenStats(cwd, raw) {
+  try {
+    const stats = tokenBudget.getSystemTokenStats(cwd);
+    output(stats, raw);
+  } catch (err) {
+    output({ error: err.message }, raw);
+  }
+}
+
+/**
+ * Trigger auto-compaction for a thread
+ *
+ * Usage: gsd-tools token auto-compact <thread-id> [--force] [--dry-run]
+ */
+function cmdTokenAutoCompact(cwd, threadId, options, raw) {
+  if (!threadId) {
+    error('thread-id required');
+  }
+
+  try {
+    const result = tokenBudget.triggerAutoCompact(cwd, threadId, options);
+    output(result, raw);
+  } catch (err) {
+    output({ error: err.message }, raw);
+  }
+}
+
+/**
+ * Detect orphaned checkpoints
+ *
+ * Usage: gsd-tools orphan detect [--type <type>] [--thread <id>] [--older-than N]
+ */
+function cmdOrphanDetect(cwd, options, raw) {
+  try {
+    const orphans = orphanDetector.detectOrphans(cwd, options);
+    output({
+      total: orphans.length,
+      orphans: orphans
+    }, raw);
+  } catch (err) {
+    output({ error: err.message }, raw);
+  }
+}
+
+/**
+ * Show orphan statistics
+ *
+ * Usage: gsd-tools orphan stats
+ */
+function cmdOrphanStats(cwd, raw) {
+  try {
+    const stats = orphanDetector.getOrphanStats(cwd);
+    output(stats, raw);
+  } catch (err) {
+    output({ error: err.message }, raw);
+  }
+}
+
+/**
+ * Clean up orphan checkpoints
+ *
+ * Usage: gsd-tools orphan cleanup [--older-than N] [--mark-only] [--dry-run]
+ */
+function cmdOrphanCleanup(cwd, options, raw) {
+  try {
+    const result = orphanDetector.cleanupOrphans(cwd, options);
+    output(result, raw);
+  } catch (err) {
+    output({ error: err.message }, raw);
+  }
+}
+
+/**
+ * Adopt orphan checkpoint into new thread
+ *
+ * Usage: gsd-tools orphan adopt <checkpoint-id> <thread-id>
+ */
+function cmdOrphanAdopt(cwd, checkpointId, newThreadId, raw) {
+  if (!checkpointId) {
+    error('checkpoint-id required');
+  }
+  if (!newThreadId) {
+    error('new thread-id required');
+  }
+
+  try {
+    const result = orphanDetector.adoptOrphan(cwd, checkpointId, newThreadId);
+    output(result, raw);
+  } catch (err) {
+    output({ error: err.message }, raw);
+  }
+}
+
+/**
+ * Find legacy agent-history.json files
+ *
+ * Usage: gsd-tools migration find
+ */
+function cmdMigrationFind(cwd, raw) {
+  try {
+    const files = migration.findLegacyFiles(cwd);
+    output({
+      total: files.length,
+      files: files
+    }, raw);
+  } catch (err) {
+    output({ error: err.message }, raw);
+  }
+}
+
+/**
+ * Validate legacy file structure
+ *
+ * Usage: gsd-tools migration validate <filepath>
+ */
+function cmdMigrationValidate(cwd, filepath, raw) {
+  if (!filepath) {
+    error('filepath required');
+  }
+
+  try {
+    const result = migration.validateLegacyFile(cwd, filepath);
+    output(result, raw);
+  } catch (err) {
+    output({ error: err.message }, raw);
+  }
+}
+
+/**
+ * Estimate migration token cost
+ *
+ * Usage: gsd-tools migration estimate <filepath>
+ */
+function cmdMigrationEstimate(cwd, filepath, raw) {
+  if (!filepath) {
+    error('filepath required');
+  }
+
+  try {
+    const estimate = migration.estimateMigrationTokens(cwd, filepath);
+    output(estimate, raw);
+  } catch (err) {
+    output({ error: err.message }, raw);
+  }
+}
+
+/**
+ * Migrate legacy file to database
+ *
+ * Usage: gsd-tools migration migrate <filepath> [--thread <id>] [--batch N] [--dry-run]
+ */
+async function cmdMigrationMigrate(cwd, filepath, options, raw) {
+  if (!filepath) {
+    error('filepath required');
+  }
+
+  try {
+    const result = await migration.migrateFromLegacy(cwd, filepath, options);
+    output(result, raw);
+  } catch (err) {
+    output({ error: err.message }, raw);
+  }
+}
+
+/**
+ * Auto-migrate all found legacy files
+ *
+ * Usage: gsd-tools migration auto [--confirm]
+ */
+async function cmdMigrationAuto(cwd, options, raw) {
+  try {
+    const result = await migration.autoMigrate(cwd, options);
+    output(result, raw);
+  } catch (err) {
+    output({ error: err.message }, raw);
+  }
+}
+
 // ─── CLI Router ───────────────────────────────────────────────────────────────
 
 async function main() {
@@ -5649,7 +5872,7 @@ async function main() {
   const cwd = process.cwd();
 
   if (!command) {
-    error('Usage: gsd-tools <command> [args] [--raw]\nCommands: state, checkpoint, handoff, resolve-model, find-phase, commit, verify-summary, verify, frontmatter, template, generate-slug, current-timestamp, list-todos, verify-path-exists, config-ensure-section, init, thread, approval');
+    error('Usage: gsd-tools <command> [args] [--raw]\nCommands: state, checkpoint, handoff, resolve-model, find-phase, commit, verify-summary, verify, frontmatter, template, generate-slug, current-timestamp, list-todos, verify-path-exists, config-ensure-section, init, thread, approval, token, orphan, migration');
   }
 
   switch (command) {
@@ -6220,6 +6443,100 @@ async function main() {
         cmdApprovalPending(cwd, threadId, raw);
       } else {
         error('Unknown approval subcommand. Available: list, status, approve, pending');
+      }
+      break;
+    }
+
+    case 'token': {
+      const subcommand = args[1];
+      if (subcommand === 'budget') {
+        const threadId = args[2];
+        if (!threadId) error('thread-id required');
+        cmdTokenBudget(cwd, threadId, raw);
+      } else if (subcommand === 'stats') {
+        cmdTokenStats(cwd, raw);
+      } else if (subcommand === 'auto-compact') {
+        const threadId = args[2];
+        if (!threadId) error('thread-id required');
+        const forceIdx = args.indexOf('--force');
+        const dryRunIdx = args.indexOf('--dry-run');
+        const options = {
+          force: forceIdx !== -1,
+          dryRun: dryRunIdx !== -1
+        };
+        cmdTokenAutoCompact(cwd, threadId, options, raw);
+      } else {
+        error('Unknown token subcommand. Available: budget, stats, auto-compact');
+      }
+      break;
+    }
+
+    case 'orphan': {
+      const subcommand = args[1];
+      if (subcommand === 'detect') {
+        const typeIdx = args.indexOf('--type');
+        const threadIdx = args.indexOf('--thread');
+        const olderThanIdx = args.indexOf('--older-than');
+        const options = {};
+        if (typeIdx !== -1) options.type = args[typeIdx + 1];
+        if (threadIdx !== -1) options.threadId = args[threadIdx + 1];
+        if (olderThanIdx !== -1) options.olderThan = parseInt(args[olderThanIdx + 1], 10);
+        cmdOrphanDetect(cwd, options, raw);
+      } else if (subcommand === 'stats') {
+        cmdOrphanStats(cwd, raw);
+      } else if (subcommand === 'cleanup') {
+        const olderThanIdx = args.indexOf('--older-than');
+        const markOnlyIdx = args.indexOf('--mark-only');
+        const dryRunIdx = args.indexOf('--dry-run');
+        const options = {};
+        if (olderThanIdx !== -1) options.olderThan = parseInt(args[olderThanIdx + 1], 10);
+        if (markOnlyIdx !== -1) options.markOnly = true;
+        if (dryRunIdx !== -1) options.dryRun = true;
+        cmdOrphanCleanup(cwd, options, raw);
+      } else if (subcommand === 'adopt') {
+        const checkpointId = args[2];
+        const newThreadId = args[3];
+        if (!checkpointId) error('checkpoint-id required');
+        if (!newThreadId) error('new thread-id required');
+        cmdOrphanAdopt(cwd, checkpointId, newThreadId, raw);
+      } else {
+        error('Unknown orphan subcommand. Available: detect, stats, cleanup, adopt');
+      }
+      break;
+    }
+
+    case 'migration': {
+      const subcommand = args[1];
+      if (subcommand === 'find') {
+        cmdMigrationFind(cwd, raw);
+      } else if (subcommand === 'validate') {
+        const filepath = args[2];
+        if (!filepath) error('filepath required');
+        cmdMigrationValidate(cwd, filepath, raw);
+      } else if (subcommand === 'estimate') {
+        const filepath = args[2];
+        if (!filepath) error('filepath required');
+        cmdMigrationEstimate(cwd, filepath, raw);
+      } else if (subcommand === 'migrate') {
+        const filepath = args[2];
+        if (!filepath) error('filepath required');
+        const threadIdx = args.indexOf('--thread');
+        const batchIdx = args.indexOf('--batch');
+        const dryRunIdx = args.indexOf('--dry-run');
+        const options = {};
+        if (threadIdx !== -1) options.threadId = args[threadIdx + 1];
+        if (batchIdx !== -1) options.batchSize = parseInt(args[batchIdx + 1], 10);
+        if (dryRunIdx !== -1) options.dryRun = true;
+        await cmdMigrationMigrate(cwd, filepath, options, raw);
+      } else if (subcommand === 'auto') {
+        const confirmIdx = args.indexOf('--confirm');
+        const dryRunIdx = args.indexOf('--dry-run');
+        const options = {};
+        if (confirmIdx !== -1) options.confirm = true;
+        if (dryRunIdx !== -1) options.dryRun = true;
+        await cmdMigrationAuto(cwd, options, raw);
+      } else {
+        error('Unknown migration subcommand. Available: find, validate, estimate, migrate, auto');
       }
       break;
     }
