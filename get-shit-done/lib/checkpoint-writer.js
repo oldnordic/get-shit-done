@@ -17,7 +17,7 @@
 
 const { randomUUID } = require('crypto');
 const { initDatabase } = require('./database');
-const { validateCheckpointV2 } = require('./validation');
+const { validateCheckpointV3 } = require('./validation');
 const tokenCounter = require('./token-counter');
 
 /**
@@ -40,12 +40,13 @@ function generateCheckpointId() {
  * Writes a checkpoint to the agent_handoffs table with full validation.
  *
  * Performs the following operations:
- * 1. Validates checkpointData against checkpoint-v2 schema
+ * 1. Validates checkpointData against checkpoint-v3 schema
  * 2. Counts tokens from checkpoint content (before database write)
  * 3. Generates checkpoint_id if not provided
  * 4. Writes to agent_handoffs table via transaction
  * 5. Updates agent_sessions table with checkpoint metadata
- * 6. Warns if approaching CHECKPOINT_THRESHOLD (85K tokens)
+ * 6. Updates checkpoint_threads table if thread_id provided
+ * 7. Warns if approaching CHECKPOINT_THRESHOLD (85K tokens)
  *
  * @param {string} cwd - Current working directory (typically process.cwd())
  * @param {Object} checkpointData - Checkpoint data object
@@ -63,6 +64,8 @@ function generateCheckpointId() {
  * @param {string} [checkpointData.last_error] - Error message (for error checkpoints)
  * @param {string} [checkpointData.failed_step] - Failed operation name (for error checkpoints)
  * @param {number} [checkpointData.retry_count] - Retry attempts (for error checkpoints)
+ * @param {string} [checkpointData.thread_id] - Thread UUID (for multi-agent coordination)
+ * @param {string} [checkpointData.parent_checkpoint_id] - Parent checkpoint UUID
  * @returns {{checkpoint_id: string, token_count: number|null, should_handoff: boolean}}
  * @throws {Error} If validation fails or database write fails
  *
@@ -74,17 +77,19 @@ function generateCheckpointId() {
  *   plan: '01',
  *   work_summary: 'Completed checkpoint schema extension',
  *   pending_tasks: ['Create checkpoint-writer module'],
- *   context_for_resume: { task: 2, files_modified: ['schemas/checkpoint-v2.json'] },
- *   decisions_made: ['Use v2 schema for error context'],
- *   files_modified: ['schemas/checkpoint-v2.json', 'lib/validation.js']
+ *   context_for_resume: { task: 2, files_modified: ['schemas/checkpoint-v3.json'] },
+ *   decisions_made: ['Use v3 schema for thread support'],
+ *   files_modified: ['schemas/checkpoint-v3.json', 'lib/validation.js'],
+ *   thread_id: 'abc123-def4-5678-90ab-cdef12345678',
+ *   parent_checkpoint_id: null
  * });
  * console.log(result.checkpoint_id); // e.g., "abc123..."
  * console.log(result.token_count); // e.g., 12450
  * console.log(result.should_handoff); // false if under threshold
  */
 async function writeCheckpoint(cwd, checkpointData) {
-  // Validate against v2 schema
-  validateCheckpointV2(checkpointData);
+  // Validate against v3 schema
+  validateCheckpointV3(checkpointData);
 
   const checkpointId = checkpointData.checkpoint_id || generateCheckpointId();
   const checkpointedAt = new Date().toISOString();
@@ -134,14 +139,15 @@ async function writeCheckpoint(cwd, checkpointData) {
 
   try {
     const saveTransaction = db.transaction((checkpoint) => {
-      // Insert into agent_handoffs
+      // Insert into agent_handoffs with thread support columns
       const insertHandoff = db.prepare(`
         INSERT INTO agent_handoffs (
           checkpoint_id, agent_id, agent_type, phase, plan,
           checkpointed_at, work_summary, pending_tasks, context_for_resume,
           decisions_made, files_modified, token_count, status,
-          last_error, failed_step, retry_count
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          resumed_at, resumed_by_agent_id, last_error, failed_step, retry_count,
+          thread_id, parent_checkpoint_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
 
       insertHandoff.run(
@@ -158,9 +164,13 @@ async function writeCheckpoint(cwd, checkpointData) {
         checkpoint.files_modified ? JSON.stringify(checkpoint.files_modified) : null,
         tokenCount,
         'active',
+        null, // resumed_at
+        null, // resumed_by_agent_id
         checkpoint.last_error || null,
         checkpoint.failed_step || null,
-        checkpoint.retry_count || null
+        checkpoint.retry_count || null,
+        checkpoint.thread_id || null,
+        checkpoint.parent_checkpoint_id || null
       );
 
       // Upsert into agent_sessions
@@ -198,6 +208,12 @@ async function writeCheckpoint(cwd, checkpointData) {
     });
 
     saveTransaction(checkpointData);
+
+    // Update thread metadata if thread_id provided
+    if (checkpointData.thread_id) {
+      const { updateThreadMetadata } = require('./thread-manager');
+      updateThreadMetadata(db, checkpointData.thread_id, checkpointId, checkpointData.agent_type, tokenCount || 0);
+    }
   } finally {
     db.close();
   }

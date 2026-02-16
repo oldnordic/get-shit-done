@@ -21,8 +21,9 @@
  * The output format is designed for orchestrator parsing with the following
  * structure:
  * - "## HANDOFF" header for reliable detection
- * - Bold field names (**Agent:**, **Checkpoint ID:**, etc.)
+ * - Bold field names (**Agent:**, **Checkpoint ID:**, **Thread ID:**, etc.)
  * - Tables for structured data (completed_tasks, current_task)
+ * - Agent Sequence section showing thread history
  * - JSON code block for context_for_resume
  * - Bullet lists for pending_tasks, decisions_made, files_modified
  *
@@ -38,12 +39,15 @@
  * @param {Array<string>} handoffData.filesModified - Modified file paths
  * @param {string} [handoffData.reason="Token budget approaching limit"] - Handoff reason
  * @param {string} [handoffData.nextAgent] - Next agent type (defaults to current agentType)
+ * @param {string} [handoffData.threadId] - Thread UUID for multi-agent coordination
+ * @param {Array<{checkpoint_id: string, agent_type: string, timestamp: string}>} [handoffData.agentSequence] - Agent sequence history
  * @returns {string} Formatted HANDOFF markdown signal
  *
  * @example
  * const signal = generateHandoffSignal({
  *   agentType: 'gsd-executor',
  *   checkpointId: '123e4567-e89b-12d3-a456-426614174000',
+ *   threadId: 'abc123-def4-5678-90ab-cdef12345678',
  *   workSummary: 'Completed database schema creation',
  *   completedTasks: [
  *     { description: 'Create agent_handoffs table', commit: 'a1b2c3d' }
@@ -52,7 +56,10 @@
  *   pendingTasks: ['Add token counting integration', 'Write checkpoint tests'],
  *   contextForResume: { phase: '03', plan: '01', task: '01' },
  *   decisionsMade: ['Use better-sqlite3 for synchronous operations'],
- *   filesModified: ['lib/database.js', 'lib/token-counter.js']
+ *   filesModified: ['lib/database.js', 'lib/token-counter.js'],
+ *   agentSequence: [
+ *     { checkpoint_id: 'cp1', agent_type: 'gsd-researcher', timestamp: '2024-01-01T00:00:00Z' }
+ *   ]
  * });
  */
 function generateHandoffSignal(handoffData) {
@@ -67,7 +74,9 @@ function generateHandoffSignal(handoffData) {
     decisionsMade = [],
     filesModified = [],
     reason = 'Token budget approaching limit',
-    nextAgent = agentType
+    nextAgent = agentType,
+    threadId = null,
+    agentSequence = []
   } = handoffData;
 
   // Validate required fields
@@ -100,6 +109,21 @@ function generateHandoffSignal(handoffData) {
   const currentTaskStatus = currentTask.status || 'unknown';
   const currentTaskTable = `| Plan | Task | Status |\n|------|------|--------|\n| ${currentTaskPlan} | ${currentTaskNum} | ${currentTaskStatus} |\n`;
 
+  // Build agent sequence list
+  let agentSequenceList = '';
+  if (agentSequence.length > 0) {
+    agentSequenceList = agentSequence
+      .map(entry => {
+        const agent = entry.agent_type || 'unknown';
+        const cpId = entry.checkpoint_id || 'unknown';
+        const ts = entry.timestamp || '';
+        return `- ${agent} (checkpoint: ${cpId}, timestamp: ${ts})`;
+      })
+      .join('\n');
+  } else {
+    agentSequenceList = '- None';
+  }
+
   // Build pending tasks list
   let pendingTasksList = '';
   if (pendingTasks.length > 0) {
@@ -125,19 +149,34 @@ function generateHandoffSignal(handoffData) {
   }
 
   // Assemble the full signal
-  return `## HANDOFF
+  let signal = `## HANDOFF
 
 **Agent:** ${agentType}
 **Checkpoint ID:** ${checkpointId}
 **Reason:** ${reason}
-**Next Agent:** ${nextAgent}
+**Next Agent:** ${nextAgent}`;
+
+  // Add Thread ID if provided
+  if (threadId) {
+    signal += `
+**Thread ID:** ${threadId}`;
+  }
+
+  signal += `
 
 ### Work Summary
 ${workSummary}
 
 ### Completed Tasks
 ${completedTasksTable}### Current Task
-${currentTaskTable}### Pending Tasks
+${currentTaskTable}`;
+
+  // Add Agent Sequence section if we have sequence data
+  signal += `
+### Agent Sequence
+${agentSequenceList}
+
+### Pending Tasks
 ${pendingTasksList}
 
 ### Context for Resume
@@ -151,6 +190,8 @@ ${decisionsList}
 ### Files Modified
 ${filesList}
 `;
+
+  return signal;
 }
 
 /**
@@ -163,11 +204,13 @@ ${filesList}
  * @returns {Object|null} Parsed handoff data or null if parsing fails
  * @returns {string} return.agentType - Agent type
  * @returns {string} return.checkpointId - Checkpoint UUID
+ * @returns {string} return.threadId - Thread UUID (if present)
  * @returns {string} return.reason - Handoff reason
  * @returns {string} return.nextAgent - Next agent type
  * @returns {string} return.workSummary - Work summary text
  * @returns {Array} return.completedTasks - Completed task objects
  * @returns {Object} return.currentTask - Current task object
+ * @returns {Array} return.agentSequence - Agent sequence history
  * @returns {Array} return.pendingTasks - Pending task descriptions
  * @returns {Object} return.contextForResume - Resume context object
  * @returns {Array} return.decisionsMade - Decision descriptions
@@ -178,6 +221,7 @@ ${filesList}
  * if (parsed) {
  *   console.log('Agent:', parsed.agentType);
  *   console.log('Checkpoint:', parsed.checkpointId);
+ *   console.log('Thread:', parsed.threadId);
  * }
  */
 function parseHandoffSignal(signalText) {
@@ -193,12 +237,15 @@ function parseHandoffSignal(signalText) {
   try {
     const result = {};
 
-    // Extract bold field values (Agent, Checkpoint ID, Reason, Next Agent)
+    // Extract bold field values (Agent, Checkpoint ID, Thread ID, Reason, Next Agent)
     const agentMatch = signalText.match(/\*\*Agent:\*\*\s*(.+?)(?:\n|$)/);
     if (agentMatch) result.agentType = agentMatch[1].trim();
 
     const checkpointMatch = signalText.match(/\*\*Checkpoint ID:\*\*\s*(.+?)(?:\n|$)/);
     if (checkpointMatch) result.checkpointId = checkpointMatch[1].trim();
+
+    const threadMatch = signalText.match(/\*\*Thread ID:\*\*\s*(.+?)(?:\n|$)/);
+    if (threadMatch) result.threadId = threadMatch[1].trim();
 
     const reasonMatch = signalText.match(/\*\*Reason:\*\*\s*(.+?)(?:\n|$)/);
     if (reasonMatch) result.reason = reasonMatch[1].trim();
@@ -250,6 +297,29 @@ function parseHandoffSignal(signalText) {
     }
     if (!result.currentTask) {
       result.currentTask = {};
+    }
+
+    // Extract Agent Sequence list
+    const agentSequenceMatch = signalText.match(/### Agent Sequence\n([\s\S]+?)\n### /);
+    if (agentSequenceMatch) {
+      const lines = agentSequenceMatch[1].trim().split('\n');
+      result.agentSequence = lines
+        .filter(line => line.trim() !== '- None')
+        .map(line => {
+          // Parse format: "- agentType (checkpoint: cpId, timestamp: ts)"
+          const match = line.match(/^-\s*(\w+(?:-[\w-]+)*)\s+\(checkpoint:\s*([^,]+),\s*timestamp:\s*([^)]+)\)/);
+          if (match) {
+            return {
+              agent_type: match[1].trim(),
+              checkpoint_id: match[2].trim(),
+              timestamp: match[3].trim()
+            };
+          }
+          return null;
+        })
+        .filter(entry => entry !== null);
+    } else {
+      result.agentSequence = [];
     }
 
     // Extract Pending Tasks list
