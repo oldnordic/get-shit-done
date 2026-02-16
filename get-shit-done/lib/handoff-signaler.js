@@ -1,15 +1,16 @@
 /**
  * Handoff signal generation module for GSD agent coordination.
  *
- * Provides standardized HANDOFF signal generation and parsing for
- * orchestrator detection during agent handoffs. Agents use this module
- * to return structured markdown that orchestrators can reliably parse
- * to spawn continuation agents.
+ * Provides standardized signal generation and parsing for
+ * orchestrator detection during agent handoffs and approvals. Agents use this module
+ * to return structured markdown that orchestrators can reliably parse.
  *
  * Key features:
  * - generateHandoffSignal(): Creates formatted markdown handoff signals
  * - parseHandoffSignal(): Extracts structured data from handoff signals
- * - Exact "## HANDOFF" header for orchestrator detection
+ * - generateApprovalSignal(): Creates formatted markdown approval requests
+ * - parseApprovalSignal(): Extracts structured data from approval signals
+ * - Exact "## HANDOFF" and "## APPROVAL_REQUIRED" headers for orchestrator detection
  * - All fields in bold markdown format for readability
  * - JSON block for context_for_resume
  * - Tables for completed_tasks and current_task
@@ -374,7 +375,282 @@ function parseHandoffSignal(signalText) {
   }
 }
 
+/**
+ * Formats context section by approval type.
+ *
+ * @param {string} approvalType - Type of approval (human-verify, decision, human-action)
+ * @param {Object} context - Approval context object
+ * @returns {string} Formatted context markdown
+ */
+function formatContextByType(approvalType, context) {
+  switch (approvalType) {
+    case 'human-verify':
+      let verifyText = '';
+      if (context.what_built) {
+        verifyText += `**What was built:** ${context.what_built}\n\n`;
+      }
+      if (context.how_to_verify && Array.isArray(context.how_to_verify)) {
+        verifyText += '**How to verify:**\n';
+        for (const step of context.how_to_verify) {
+          verifyText += `${step}\n`;
+        }
+      } else if (context.verification_steps) {
+        verifyText += `**Verification steps:** ${context.verification_steps}\n`;
+      }
+      if (context.url) {
+        verifyText += `\n**URL:** ${context.url}\n`;
+      }
+      return verifyText.trim() || 'No additional context provided.';
+
+    case 'decision':
+      let decisionText = '';
+      if (context.decision) {
+        decisionText += `**Decision needed:** ${context.decision}\n\n`;
+      }
+      if (context.options) {
+        decisionText += '**Options:**\n\n';
+        if (Array.isArray(context.options)) {
+          for (const option of context.options) {
+            if (typeof option === 'string') {
+              decisionText += `- ${option}\n`;
+            } else if (option.name && option.description) {
+              decisionText += `- **${option.name}**: ${option.description}\n`;
+            }
+          }
+        } else {
+          // Handle object with named options
+          for (const [key, value] of Object.entries(context.options)) {
+            decisionText += `- **${key}**: ${value}\n`;
+          }
+        }
+      }
+      if (context.context) {
+        decisionText += `\n**Context:** ${context.context}\n`;
+      }
+      if (context.recommendation) {
+        decisionText += `\n**Recommendation:** ${context.recommendation}\n`;
+      }
+      return decisionText.trim() || 'No decision context provided.';
+
+    case 'human-action':
+      let actionText = '';
+      if (context.action) {
+        actionText += `**Action required:** ${context.action}\n\n`;
+      }
+      if (context.instructions) {
+        if (Array.isArray(context.instructions)) {
+          actionText += '**Instructions:**\n';
+          for (const step of context.instructions) {
+            actionText += `${step}\n`;
+          }
+        } else {
+          actionText += `**Instructions:** ${context.instructions}\n`;
+        }
+      }
+      if (context.url) {
+        actionText += `\n**URL:** ${context.url}\n`;
+      }
+      if (context.code) {
+        actionText += `\n**Code to run:**\n\`\`\`\n${context.code}\n\`\`\`\n`;
+      }
+      if (context.verification_command) {
+        actionText += `\n**Verification:** \`${context.verification_command}\`\n`;
+      }
+      return actionText.trim() || 'No action instructions provided.';
+
+    default:
+      return JSON.stringify(context, null, 2);
+  }
+}
+
+/**
+ * Formats action required section by approval type.
+ *
+ * @param {string} approvalType - Type of approval (human-verify, decision, human-action)
+ * @param {Object} context - Approval context object
+ * @returns {string} Formatted action required markdown
+ */
+function formatActionRequired(approvalType, context) {
+  switch (approvalType) {
+    case 'human-verify':
+      return 'Verify the completed work and type "approved" or describe any issues found.';
+    case 'decision':
+      if (context.options && Array.isArray(context.options)) {
+        const optionKeys = context.options.map(o => {
+          if (typeof o === 'string') return o.toLowerCase().replace(/\s+/g, '-');
+          return o.name ? o.name.toLowerCase().replace(/\s+/g, '-') : 'option';
+        }).join(', ');
+        return `Select an option: ${optionKeys}`;
+      }
+      return 'Select an option or provide your decision.';
+    case 'human-action':
+      if (context.verification_command) {
+        return `Complete the manual action and type "done" when finished. Verify with: \`${context.verification_command}\``;
+      }
+      return 'Complete the manual action and type "done" when finished.';
+    default:
+      return 'Type "approved" to continue or provide feedback.';
+  }
+}
+
+/**
+ * Generates a standardized APPROVAL_REQUIRED signal markdown string.
+ *
+ * The output format is designed for orchestrator parsing with the following
+ * structure:
+ * - "## APPROVAL_REQUIRED" header for reliable detection
+ * - Bold field names (**Thread ID:**, **Approval ID:**, etc.)
+ * - Context section formatted by approval type
+ * - Action Required section with user instructions
+ *
+ * @param {Object} approvalData - Approval data object
+ * @param {string} approvalData.approvalId - UUID of approval request
+ * @param {string} approvalData.threadId - Thread UUID
+ * @param {string} approvalData.checkpointId - UUID of checkpoint
+ * @param {string} approvalData.approvalType - Type of approval (human-verify, decision, human-action)
+ * @param {Object} approvalData.context - Approval context object (type-specific)
+ * @returns {string} Formatted APPROVAL_REQUIRED markdown signal
+ *
+ * @example
+ * const signal = generateApprovalSignal({
+ *   approvalId: 'app-123',
+ *   threadId: 'thread-456',
+ *   checkpointId: 'cp-789',
+ *   approvalType: 'human-verify',
+ *   context: {
+ *     what_built: 'Authentication system',
+ *     how_to_verify: ['Visit /login', 'Enter credentials', 'Check token']
+ *   }
+ * });
+ */
+function generateApprovalSignal(approvalData) {
+  const {
+    approvalId,
+    threadId,
+    checkpointId,
+    approvalType,
+    context = {}
+  } = approvalData;
+
+  // Validate required fields
+  if (!approvalId) {
+    throw new Error('approvalId is required for approval signal');
+  }
+  if (!threadId) {
+    throw new Error('threadId is required for approval signal');
+  }
+  if (!checkpointId) {
+    throw new Error('checkpointId is required for approval signal');
+  }
+  if (!approvalType) {
+    throw new Error('approvalType is required for approval signal');
+  }
+
+  // Format context by type
+  const contextSection = formatContextByType(approvalType, context);
+
+  // Format action required by type
+  const actionRequired = formatActionRequired(approvalType, context);
+
+  // Assemble the signal
+  return `## APPROVAL_REQUIRED
+
+**Thread ID:** ${threadId}
+**Approval ID:** ${approvalId}
+**Checkpoint ID:** ${checkpointId}
+**Approval Type:** ${approvalType}
+
+### Context
+${contextSection}
+
+### Action Required
+${actionRequired}
+
+### Resume Signal
+Type "approved" or provide feedback to continue.
+`;
+}
+
+/**
+ * Parses an APPROVAL_REQUIRED signal markdown string into a structured object.
+ *
+ * Extracts all fields from an APPROVAL_REQUIRED signal using regex patterns.
+ * Returns null if the signal doesn't match the expected format.
+ *
+ * @param {string} signalText - The APPROVAL_REQUIRED markdown signal to parse
+ * @returns {Object|null} Parsed approval data or null if parsing fails
+ * @returns {string} return.threadId - Thread UUID
+ * @returns {string} return.approvalId - Approval UUID
+ * @returns {string} return.checkpointId - Checkpoint UUID
+ * @returns {string} return.approvalType - Type of approval
+ * @returns {string} return.context - Context section text
+ * @returns {string} return.actionRequired - Action required section text
+ *
+ * @example
+ * const parsed = parseApprovalSignal(signalMarkdown);
+ * if (parsed) {
+ *   console.log('Thread:', parsed.threadId);
+ *   console.log('Approval:', parsed.approvalId);
+ *   console.log('Type:', parsed.approvalType);
+ * }
+ */
+function parseApprovalSignal(signalText) {
+  if (!signalText || typeof signalText !== 'string') {
+    return null;
+  }
+
+  // Check for APPROVAL_REQUIRED header
+  if (!signalText.includes('## APPROVAL_REQUIRED')) {
+    return null;
+  }
+
+  try {
+    const result = {};
+
+    // Extract bold field values
+    const threadMatch = signalText.match(/\*\*Thread ID:\*\*\s*(.+?)(?:\n|$)/);
+    if (threadMatch) result.threadId = threadMatch[1].trim();
+
+    const approvalMatch = signalText.match(/\*\*Approval ID:\*\*\s*(.+?)(?:\n|$)/);
+    if (approvalMatch) result.approvalId = approvalMatch[1].trim();
+
+    const checkpointMatch = signalText.match(/\*\*Checkpoint ID:\*\*\s*(.+?)(?:\n|$)/);
+    if (checkpointMatch) result.checkpointId = checkpointMatch[1].trim();
+
+    const typeMatch = signalText.match(/\*\*Approval Type:\*\*\s*(.+?)(?:\n|$)/);
+    if (typeMatch) result.approvalType = typeMatch[1].trim();
+
+    // Extract Context section (between ### Context and ### Action Required)
+    const contextMatch = signalText.match(/### Context\n([\s\S]+?)\n### Action Required/);
+    if (contextMatch) {
+      result.context = contextMatch[1].trim();
+    } else {
+      result.context = '';
+    }
+
+    // Extract Action Required section (between ### Action Required and ### Resume Signal)
+    const actionMatch = signalText.match(/### Action Required\n([\s\S]+?)\n### Resume Signal/);
+    if (actionMatch) {
+      result.actionRequired = actionMatch[1].trim();
+    } else {
+      result.actionRequired = '';
+    }
+
+    // Validate required fields
+    if (!result.threadId || !result.approvalId || !result.checkpointId || !result.approvalType) {
+      return null;
+    }
+
+    return result;
+  } catch (error) {
+    // If parsing fails for any reason, return null
+    return null;
+  }
+}
+
 module.exports = {
   generateHandoffSignal,
-  parseHandoffSignal
+  parseHandoffSignal,
+  generateApprovalSignal,
+  parseApprovalSignal
 };
