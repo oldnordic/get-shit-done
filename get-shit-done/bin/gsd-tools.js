@@ -123,6 +123,13 @@
  *     checkpoint compact status <thread-id>      Check if thread needs compaction
  *     checkpoint compact list-summaries           List all summary checkpoints
  *
+ *   Time Travel Operations:
+ *     checkpoint rollback <checkpoint-id>         Rollback to checkpoint state
+ *       [--dry-run] [--force] [--no-branch]      Preview, force restore, skip branch creation
+ *     checkpoint return [--delete-branch]        Return from rollback to original state
+ *     checkpoint history <checkpoint-id>         Show checkpoint timeline with ancestors/descendants
+ *     checkpoint timeline <thread-id>            Show full thread timeline with git commits
+ *
  * Thread Operations:
  *   thread create --phase <N> --name <name>   Create new thread for phase
  *   thread list [--phase <N>]                 List threads (optionally filter by phase)
@@ -159,10 +166,11 @@ const { initDatabase, SCHEMA_VERSION } = require('../lib/database');
 const { validateCheckpoint } = require('../lib/validation');
 const tokenCounter = require('../lib/token-counter');
 const checkpointWriter = require('../lib/checkpoint-writer');
-const { loadCheckpoint, listCheckpoints, verifyCheckpointState, repairCheckpoint } = require('../lib/checkpoint-loader');
+const { loadCheckpoint, listCheckpoints, verifyCheckpointState, repairCheckpoint, getCheckpointTimeline } = require('../lib/checkpoint-loader');
 const { generateHandoffSignal, parseHandoffSignal } = require('../lib/handoff-signaler');
 const threadManager = require('../lib/thread-manager');
 const compactor = require('../lib/checkpoint-compactor');
+const timeTravel = require('../lib/time-travel');
 
 // ─── Model Profile Table ─────────────────────────────────────────────────────
 
@@ -4956,6 +4964,136 @@ async function cmdCheckpointRepair(cwd, checkpointId, raw) {
   }
 }
 
+// ─── Time Travel Commands ───────────────────────────────────────────────────────
+
+async function cmdCheckpointRollback(cwd, checkpointId, options, raw) {
+  const result = await timeTravel.rollbackToCheckpoint(cwd, checkpointId, options);
+
+  if (!raw) {
+    if (result.dry_run) {
+      console.error('Checkpoint Rollback (Dry Run)');
+      console.error('=============================');
+      console.error(`Checkpoint ID: ${result.checkpoint_id}`);
+      console.error(`Previous commit: ${result.previous_commit.slice(0, 8)}`);
+      console.error(`Previous branch: ${result.previous_branch}`);
+      console.error(`Target commit: ${result.target_commit !== 'unknown' ? result.target_commit.slice(0, 8) : 'N/A'}`);
+      console.error(`Has uncommitted changes: ${result.has_uncommitted_changes}`);
+      console.error(`Would create branch: ${result.would_create_branch}`);
+      console.error(`Rollback branch: ${result.rollback_branch || 'N/A'}`);
+      console.error('');
+      console.error('To perform the actual rollback, run without --dry-run flag:');
+      console.error(`  node gsd-tools.js checkpoint rollback ${checkpointId}`);
+    } else {
+      console.error('Checkpoint Rollback Complete');
+      console.error('============================');
+      console.error(`Checkpoint ID: ${result.checkpoint_id}`);
+      console.error(`Previous commit: ${result.previous_commit.slice(0, 8)}`);
+      console.error(`Current commit: ${result.current_commit.slice(0, 8)}`);
+      console.error(`Rollback branch: ${result.rollback_branch || 'N/A'}`);
+      if (result.rollback_checkpoint_id) {
+        console.error(`Rollback checkpoint: ${result.rollback_checkpoint_id}`);
+      }
+      console.error(`Files restored: ${result.files_restored}`);
+      console.error('');
+      console.error('To return to original state, run:');
+      console.error(`  node gsd-tools.js checkpoint return --delete-branch`);
+    }
+  }
+
+  output(result, raw);
+}
+
+async function cmdCheckpointReturn(cwd, options, raw) {
+  const currentState = timeTravel.getCurrentGitState(cwd);
+  let rollbackBranch = currentState.branch;
+
+  if (!rollbackBranch.startsWith(timeTravel.ROLLBACK_BRANCH_PREFIX)) {
+    const { execSync } = require('child_process');
+    try {
+      const branchesResult = execSync('git branch --format \'%(refname:short)\'', {
+        cwd,
+        stdio: 'pipe',
+        encoding: 'utf-8'
+      });
+      const rollbackBranches = branchesResult.trim().split('\n')
+        .filter(b => b.startsWith(timeTravel.ROLLBACK_BRANCH_PREFIX));
+
+      if (rollbackBranches.length > 0) {
+        rollbackBranch = rollbackBranches[0];
+      } else {
+        error('No rollback branch found. Current branch is not a rollback branch.');
+      }
+    } catch (err) {
+      error(`Failed to find rollback branch: ${err.message}`);
+    }
+  }
+
+  const result = timeTravel.returnFromRollback(cwd, rollbackBranch, options);
+
+  if (!raw) {
+    console.error('Returned from Rollback');
+    console.error('======================');
+    console.error(`Previous branch: ${result.previous_branch}`);
+    console.error(`Current branch: ${result.current_branch}`);
+    console.error(`Branch deleted: ${result.branch_deleted}`);
+  }
+
+  output(result, raw);
+}
+
+async function cmdCheckpointHistory(cwd, checkpointId, raw) {
+  const history = await timeTravel.getCheckpointHistory(cwd, checkpointId);
+
+  if (!raw) {
+    console.error('Checkpoint History');
+    console.error('==================');
+    console.error(`Checkpoint ID: ${checkpointId}`);
+    console.error(`Total entries: ${history.length}`);
+    console.error('');
+
+    history.forEach((entry, i) => {
+      const relationship = entry.relationship.padEnd(12);
+      const shortId = entry.checkpoint_id.slice(0, 8);
+      const timestamp = entry.checkpointed_at.slice(0, 19).replace('T', ' ');
+      const commit = entry.commit_hash ? entry.commit_hash.slice(0, 8) : 'N/A';
+      console.error(`${i + 1}. [${relationship}] ${shortId} at ${timestamp}`);
+      console.error(`   Commit: ${commit}`);
+      console.error(`   ${entry.work_summary.substring(0, 80)}`);
+      console.error('');
+    });
+  }
+
+  output({ checkpoint_id: checkpointId, history }, raw);
+}
+
+async function cmdCheckpointTimeline(cwd, threadId, raw) {
+  const timeline = await getCheckpointTimeline(cwd, threadId);
+
+  if (!raw) {
+    console.error('Thread Timeline');
+    console.error('===============');
+    console.error(`Thread ID: ${threadId}`);
+    console.error(`Checkpoints: ${timeline.length}`);
+    console.error('');
+
+    timeline.forEach((entry, i) => {
+      const shortId = entry.checkpoint_id.slice(0, 8);
+      const timestamp = entry.checkpointed_at.slice(0, 19).replace('T', ' ');
+      const commit = entry.commit_hash ? entry.commit_hash.slice(0, 8) : 'N/A';
+      console.error(`${i + 1}. ${shortId} at ${timestamp}`);
+      console.error(`   Agent: ${entry.agent_type} (${entry.agent_id.slice(0, 8)})`);
+      console.error(`   Commit: ${commit}`);
+      if (entry.phase && entry.plan) {
+        console.error(`   Phase: ${entry.phase}-${entry.plan}`);
+      }
+      console.error(`   ${entry.work_summary.substring(0, 80)}`);
+      console.error('');
+    });
+  }
+
+  output({ thread_id: threadId, timeline }, raw);
+}
+
 // ─── Checkpoint Compaction Commands ─────────────────────────────────────────────
 
 async function cmdCheckpointCompactThread(cwd, threadId, options, raw) {
@@ -5953,8 +6091,32 @@ async function main() {
         } else {
           error('Unknown compact subcommand. Available: thread, before, status, list-summaries');
         }
+      } else if (subcommand === 'rollback') {
+        const checkpointId = args[2];
+        if (!checkpointId) error('checkpoint-id required for rollback command');
+        const dryRunIdx = args.indexOf('--dry-run');
+        const forceIdx = args.indexOf('--force');
+        const noBranchIdx = args.indexOf('--no-branch');
+        await cmdCheckpointRollback(cwd, checkpointId, {
+          dryRun: dryRunIdx !== -1,
+          force: forceIdx !== -1,
+          createBranch: noBranchIdx === -1
+        }, raw);
+      } else if (subcommand === 'return') {
+        const deleteBranchIdx = args.indexOf('--delete-branch');
+        await cmdCheckpointReturn(cwd, {
+          deleteBranch: deleteBranchIdx !== -1
+        }, raw);
+      } else if (subcommand === 'history') {
+        const checkpointId = args[2];
+        if (!checkpointId) error('checkpoint-id required for history command');
+        await cmdCheckpointHistory(cwd, checkpointId, raw);
+      } else if (subcommand === 'timeline') {
+        const threadId = args[2];
+        if (!threadId) error('thread-id required for timeline command');
+        await cmdCheckpointTimeline(cwd, threadId, raw);
       } else {
-        error('Unknown checkpoint subcommand. Available: init, save, write-for-agent, load, list, list-status, count, status, verify, repair, compact');
+        error('Unknown checkpoint subcommand. Available: init, save, write-for-agent, load, list, list-status, count, status, verify, repair, compact, rollback, return, history, timeline');
       }
       break;
     }
