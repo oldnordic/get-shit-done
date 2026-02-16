@@ -3818,6 +3818,104 @@ function cmdProgressDelete(cwd, phase, force, raw) {
   }, raw, `Deleted ${deleted} tasks from phase ${phase}`);
 }
 
+/**
+ * Configure auto-tracking
+ */
+function cmdProgressAutoTrack(cwd, action, key, value, raw) {
+  const autoTracker = require('../lib/progress/auto-tracker.js');
+
+  if (action === 'enable') {
+    autoTracker.configure({ enabled: true });
+    output({ enabled: true }, raw, 'Auto-tracking enabled');
+  } else if (action === 'disable') {
+    autoTracker.configure({ enabled: false });
+    output({ enabled: false }, raw, 'Auto-tracking disabled');
+  } else if (action === 'config') {
+    if (!key || !value) {
+      error('Usage: progress auto-track config <key> <value>');
+    }
+    const config = {};
+    // Parse value based on key
+    if (key === 'stall_threshold_minutes' || key === 'progress_save_interval_minutes') {
+      config[key] = parseInt(value, 10);
+    } else if (key === 'auto_track_checkpoints') {
+      config[key] = value === 'true' || value === '1';
+    } else {
+      config[key] = value;
+    }
+    autoTracker.configure(config);
+    output({ configured: true, key, value: config[key] }, raw, `Set ${key} = ${config[key]}`);
+  } else if (action === 'status') {
+    const config = autoTracker.getConfig();
+    const sessions = autoTracker.getActiveSessions();
+    output({
+      config,
+      active_sessions: sessions.length,
+      sessions
+    }, raw, `Auto-tracking: ${config.enabled ? 'enabled' : 'disabled'} (${sessions.length} active)`);
+  } else if (action === 'cleanup') {
+    const cleaned = autoTracker.cleanupStaleSessions();
+    output({ cleaned }, raw, `Cleaned up ${cleaned} stale session(s)`);
+  } else if (action === 'shutdown') {
+    const closed = autoTracker.shutdown();
+    output({ closed }, raw, `Closed ${closed} tracking session(s)`);
+  } else {
+    error('Usage: progress auto-track <enable|disable|config|status|cleanup|shutdown> [key] [value]');
+  }
+}
+
+/**
+ * Start auto-tracked task
+ */
+function cmdProgressAutoStart(cwd, phase, plan, taskName, raw) {
+  if (!phase || !plan || !taskName) {
+    error('Usage: progress auto-start <phase> <plan> <task_name>');
+  }
+
+  const autoTracker = require('../lib/progress/auto-tracker.js');
+  const sessionId = autoTracker.autoTrackTask(phase, plan, taskName);
+
+  output({
+    started: true,
+    session_id: sessionId,
+    phase,
+    plan,
+    task_name: taskName
+  }, raw, `Auto-tracking started: ${taskName}`);
+}
+
+/**
+ * Complete auto-tracked task
+ */
+function cmdProgressAutoComplete(cwd, sessionId, tokenStr, raw) {
+  if (!sessionId) {
+    error('Usage: progress auto-complete <session_id> [--tokens N]');
+  }
+
+  const autoTracker = require('../lib/progress/auto-tracker.js');
+
+  const completion = {};
+  if (tokenStr) {
+    const match = tokenStr.match(/(\d+)/);
+    if (match) {
+      completion.token_count = parseInt(match[1], 10);
+    }
+  }
+
+  const task = autoTracker.completeTask(sessionId, completion);
+
+  if (!task) {
+    error('Session not found or auto-tracking disabled');
+  }
+
+  output({
+    completed: true,
+    task_id: task.id,
+    task_name: task.task_name,
+    status: task.status
+  }, raw, `Auto-tracking completed: ${task.task_name}`);
+}
+
 // ─── Todo Complete ────────────────────────────────────────────────────────────
 
 function cmdTodoComplete(cwd, filename, raw) {
@@ -6530,6 +6628,15 @@ async function main() {
         case 'delete':
           cmdProgressDelete(cwd, remainingArgs[0], args.includes('--force'), raw);
           break;
+        case 'auto-track':
+          cmdProgressAutoTrack(cwd, remainingArgs[0], remainingArgs[1], remainingArgs[2], raw);
+          break;
+        case 'auto-start':
+          cmdProgressAutoStart(cwd, remainingArgs[0], remainingArgs[1], remainingArgs[2], raw);
+          break;
+        case 'auto-complete':
+          cmdProgressAutoComplete(cwd, remainingArgs[0], remainingArgs[1], raw);
+          break;
         case 'json':
         case 'table':
         case 'bar':
@@ -6553,6 +6660,11 @@ async function main() {
   progress list <phase> [status]                   List tasks
   progress velocity <phase>                        Show velocity metrics
   progress delete <phase> --force                  Delete phase data
+  progress auto-track <enable|disable|config>      Configure auto-tracking
+  progress auto-track status                        Show auto-tracking status
+  progress auto-track cleanup                      Clean up stale sessions
+  progress auto-start <phase> <plan> <task>        Start auto-tracked task
+  progress auto-complete <session_id> [opts]       Complete auto-tracked task
   progress [json|table|bar]                        Legacy progress render
 
 Options for start/complete:
