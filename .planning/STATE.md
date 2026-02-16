@@ -1,0 +1,128 @@
+# Project State
+
+## Project Reference
+
+See: .planning/PROJECT.md (updated 2026-02-15)
+
+**Core value:** Agents never lose context or repeat work due to token exhaustion
+**Current focus:** Phase 6 - State Verification
+
+## Current Position
+
+Phase: 6 of 7 (State Verification)
+Plan: 2 of 2 complete
+Status: Checkpoint validation on resume with drift detection implemented
+Last activity: 2026-02-16 — Implemented checkpoint-loader.js with verification, schema v5 migration, CLI commands for checkpoint management
+
+Progress: [█████████] 100% (17 of 17 plans complete)
+
+## Performance Metrics
+
+**Velocity:**
+- Total plans completed: 17
+- Average duration: 4.0 min
+- Total execution time: 1.08 hours
+
+**By Phase:**
+
+| Phase | Plans | Total | Avg/Plan |
+|-------|-------|-------|----------|
+| 01-database-foundation | 3 | 3 | 4min |
+| 02-token-counting | 2 | 2 | 3min |
+| 03-agent-checkpointing | 5 | 5 | 3min |
+| 04-orchestrator-handoff | 4 | 4 | 4min |
+| 05-multi-agent-coordination | 2 | 2 | 6min |
+| 06-state-verification | 2 | 2 | 6min |
+
+**Recent Trend:**
+- Last 5 plans: 5.4min
+- Trend: State verification complete, ready for Phase 7
+
+*Updated after each plan completion*
+| Phase 06-state-verification P02 | 4min | 4 tasks | 4 files |
+| Phase 06-state-verification P01 | 8min | 4 tasks | 4 files |
+| Phase 05-multi-agent-coordination P02 | 5min | 4 tasks | 7 files |
+| Phase 05-multi-agent-coordination P01 | 7min | 4 tasks | 6 files |
+| Phase 04-orchestrator-handoff P04 | 2min | 2 tasks | 2 files |
+| Phase 06 P02 | 4min | 4 tasks | 4 files |
+
+## Accumulated Context
+
+### Decisions
+
+Decisions are logged in PROJECT.md Key Decisions table.
+Recent decisions affecting current work:
+
+- **better-sqlite3 chosen over node:sqlite**: Stable synchronous API vs experimental built-in requiring flag
+- **WAL mode enabled by default**: Prevents database locking in concurrent agent spawn scenarios
+- **Three-table schema design**: agent_handoffs (checkpoints), agent_sessions (lifecycle), agent_messages (future pub/sub)
+- **Automatic checkpoint_id generation**: Uses randomUUID() when caller doesn't provide checkpoint_id
+- **Transactional checkpoint saves**: Both agent_handoffs and agent_sessions updated atomically
+- **Dual-mode token counting**: SDK primary with character estimation fallback for zero-API scenarios
+- **Token counting BEFORE save**: Count tokens before database insert to prevent bloated checkpoints
+- **85K checkpoint threshold**: 42.5% of 200K context leaves 115K buffer for model response
+- **Checkpoint v2 schema**: Extended v1 with error context fields (last_error, failed_step, retry_count)
+- **checkpoint-writer.js module**: Agent utilities for checkpoint writes with validation and token counting
+- **gsd-tools write-for-agent**: CLI command for orchestrators to write agent checkpoints
+- **HANDOFF signal format**: Standardized "## HANDOFF" markdown for orchestrator detection
+- **handoff-signaler.js module**: generateHandoffSignal() creates, parseHandoffSignal() extracts handoff data
+- **Bold field names**: **Agent:**, **Checkpoint ID:**, etc. for regex-based parsing
+- **Table format for structured data**: completed_tasks and current_task use markdown tables
+- **JSON block for context**: context_for_resume embedded as ```json code block
+- **Agent checkpoint protocol**: All 7 agent types support checkpoint writing with token budget detection
+- **Token budget check before expensive ops**: shouldCheckpoint() called before file reads, agent spawns, multiple tool calls
+- **Agent-specific context_for_resume**: Each agent type preserves relevant state for continuation (executor: tasks, planner: dependency_graph, researcher: sources, verifier: checks, mapper: structure, debugger: error context)
+- **Error checkpoint pattern**: writeErrorCheckpoint() with last_error, failed_step, retry_count for recovery
+- **Error context database persistence**: agent_handoffs table includes last_error, failed_step, retry_count columns (schema v2)
+- **Schema migration pattern**: ALTER TABLE ADD COLUMN with idempotency check for safe database upgrades
+- **Orchestrator HANDOFF detection**: execute-phase.md and plan-phase.md check agent responses for ## HANDOFF header
+- **parseHandoffSignal() in orchestrator**: Extracts agentType, checkpointId, workSummary, pendingTasks, contextForResume
+- **Detection timing**: HANDOFF parsing happens AFTER agent task completion, not during
+- **Error handling for HANDOFF**: Log failures but continue normal completion flow
+- **--resume-checkpoint flag**: init execute-phase and init plan-phase support loading checkpoint data from database
+- **Checkpoint data in init JSON**: checkpoint_data field contains parsed checkpoint object with all fields
+- **Continuation agent spawn pattern**: Fresh agent with continuation_prompt template embedding checkpoint context
+- **Fresh agent over resume**: Explicit state via continuation_prompt more reliable than resume parameter
+- **HANDOFF loop integration**: detect -> parse -> spawn -> resume flow documented in both orchestrator workflows
+- **Generation tracking limits**: Max 5 generations for executor agents, max 3 for planning agents
+- **Continuation uses same model**: Continuation agents use same model profile as original agent
+- **Orchestrator context efficiency**: Store only checkpoint_id, not full checkpoint data, to prevent orchestrator bloat
+- [Phase 04]: Agent HANDOFF return protocol: writeCheckpoint() -> generateHandoffSignal() -> return — Agents need explicit instructions for when and how to return HANDOFF signals
+- [Phase 04]: Orchestrator HANDOFF handling: detect -> parse -> spawn -> resume — Orchestrators need complete flow documentation for handoff handling
+- [Phase 04]: Generation limits: 5 for executors, 3 for planners — Prevent infinite handoff loops while allowing legitimate multi-generation work
+- [Phase 05]: Thread ID nullable in v3 schema — Allows backward compatibility with v2 checkpoints, threads optional for single-agent workflows
+- [Phase 05]: Agent sequence as JSON string — SQLite doesn't have native JSON array type, storing as string and parsing on read is simpler than separate junction table
+- [Phase 05]: Thread status state machine — Prevents invalid transitions (e.g., complete -> active) via ValidTransitions object
+- [Phase 05]: CLI --raw flag for JSON output — Enables programmatic consumption vs human-readable formatted output
+- [Phase 05]: Schema v4 thread_approvals table — Approval workflow with foreign keys to checkpoint_threads and agent_handoffs
+- [Phase 05]: Approval status enum — pending, approved, rejected for state machine
+- [Phase 05]: Approval type enum — human-verify, decision, human-action mapping to checkpoint types
+- [Phase 05]: WAITING_APPROVAL from CREATED — Allows first checkpoint to require approval before any work is committed
+- [Phase 05]: ## APPROVAL_REQUIRED header — Follows HANDOFF pattern for orchestrator detection
+- [Phase 05]: Context formatted by approval type — human-verify shows what_built/how_to_verify, decision shows options, human-action shows instructions
+- [Phase 05]: Approval workflow in orchestrators — execute-phase, plan-phase, execute-plan all document approval flow
+- [Phase 06]: Verification errors block checkpoint write - ensures only valid state persisted
+- [Phase 06]: Large file threshold at 10MB with partial hashing of first/last 1MB
+- [Phase 06]: self_check nullable in v4 schema for backward compatibility
+- [Phase 06]: Schema v5 self_check column - nullable column for verification data persistence
+- [Phase 06]: Checkpoint verification on resume - loadCheckpoint verifies state before return
+- [Phase 06]: Auto-repair requires GSD_AUTO_REPAIR - safety flag prevents accidental checkpoint updates
+- [Phase 06]: CheckpointVerificationError with mismatches - detailed diagnostic for drift detection
+- [Phase 06]: Verification failures block resume - agents cannot continue from invalid state
+- [Phase 06]: Schema v5 self_check column - nullable column for verification data persistence
+- [Phase 06]: Auto-repair requires GSD_AUTO_REPAIR - safety flag prevents accidental checkpoint updates
+- [Phase 06]: CheckpointVerificationError with mismatches - detailed diagnostic for drift detection
+
+### Pending Todos
+
+None yet.
+
+### Blockers/Concerns
+
+None yet.
+
+## Session Continuity
+
+Last session: 2026-02-16
+Stopped at: Completed 06-02 (Checkpoint Validation on Resume)
+Resume file: .planning/phases/06-state-verification/06-02-SUMMARY.md
