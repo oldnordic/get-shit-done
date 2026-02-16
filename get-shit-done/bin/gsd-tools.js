@@ -101,6 +101,31 @@
  *     --stopped-at "..."
  *     [--resume-file path]
  *
+ * Checkpoint Operations:
+ *   checkpoint init                     Initialize database
+ *   checkpoint save <data>              Save checkpoint JSON
+ *   checkpoint write-for-agent <type>   Write checkpoint for agent type
+ *     <data>
+ *   checkpoint load --agent <id>        Load checkpoint by agent ID
+ *   checkpoint list [--agent id]        List checkpoints with filters
+ *     [--status s] [--limit N] [--sort field]
+ *   checkpoint count <content>          Count tokens for content
+ *     [--file path]
+ *   checkpoint status                   Show checkpoint system status
+ *
+ * Thread Operations:
+ *   thread create --phase <N> --name <name>   Create new thread for phase
+ *   thread list [--phase <N>]                 List threads (optionally filter by phase)
+ *   thread status <thread-id>                 Get detailed thread status with checkpoints
+ *     [--raw]
+ *   thread checkpoints <thread-id>            List all checkpoints in thread
+ *     [--limit N] [--include-archived]
+ *   thread narrative <thread-id>              Get thread narrative summary
+ *
+ * Handoff Operations:
+ *   handoff generate <checkpoint-id> <agent-type>  Generate HANDOFF signal
+ *     [--reason <text>] [--next-agent <type>] [--work-summary <text>]
+ *
  * Compound Commands (workflow-specific initialization):
  *   init execute-phase <phase>         All context for execute-phase workflow
  *   init plan-phase <phase>            All context for plan-phase workflow
@@ -125,6 +150,7 @@ const { validateCheckpoint } = require('../lib/validation');
 const tokenCounter = require('../lib/token-counter');
 const checkpointWriter = require('../lib/checkpoint-writer');
 const { generateHandoffSignal, parseHandoffSignal } = require('../lib/handoff-signaler');
+const threadManager = require('../lib/thread-manager');
 
 // ─── Model Profile Table ─────────────────────────────────────────────────────
 
@@ -4851,6 +4877,118 @@ async function cmdHandoffGenerate(cwd, checkpointId, agentType, options = {}) {
   process.stdout.write(signal);
 }
 
+// ─── Thread Commands ─────────────────────────────────────────────────────────────
+
+/**
+ * Create a new checkpoint thread
+ *
+ * Usage: gsd-tools thread create --phase <N> --name <phase-name>
+ */
+function cmdThreadCreate(cwd, phaseNumber, phaseName, raw) {
+  const threadId = threadManager.createThread(cwd, phaseNumber, phaseName);
+
+  const result = {
+    thread_id: threadId,
+    phase: phaseNumber,
+    phase_name: phaseName,
+    status: 'created',
+    created_at: new Date().toISOString()
+  };
+
+  output(result, raw);
+}
+
+/**
+ * List checkpoint threads
+ *
+ * Usage: gsd-tools thread list [--phase <N>]
+ */
+function cmdThreadList(cwd, phaseNumber, raw) {
+  const db = initDatabase(cwd);
+
+  try {
+    let query = 'SELECT * FROM checkpoint_threads';
+    const params = [];
+
+    if (phaseNumber) {
+      query += ' WHERE phase_number = ?';
+      params.push(phaseNumber);
+    }
+
+    query += ' ORDER BY created_at DESC';
+
+    const stmt = db.prepare(query);
+    const rows = stmt.all(...params);
+
+    const threads = rows.map(row => ({
+      thread_id: row.thread_id,
+      phase: row.phase_number,
+      phase_name: row.phase_name,
+      status: row.status,
+      total_checkpoints: row.total_checkpoints,
+      token_usage: row.token_usage,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+      last_activity: row.last_activity
+    }));
+
+    output(threads, raw);
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Get detailed thread status with checkpoints
+ *
+ * Usage: gsd-tools thread status <thread-id> [--raw]
+ */
+function cmdThreadStatus(cwd, threadId, raw) {
+  const thread = threadManager.getThread(cwd, threadId);
+
+  if (!thread) {
+    error(`Thread ${threadId} not found`);
+  }
+
+  const checkpoints = threadManager.getThreadCheckpoints(cwd, threadId);
+  const narrative = threadManager.getThreadNarrative(cwd, threadId);
+
+  const result = {
+    thread: thread,
+    checkpoints: checkpoints,
+    narrative: narrative
+  };
+
+  output(result, raw);
+}
+
+/**
+ * List checkpoints in a thread
+ *
+ * Usage: gsd-tools thread checkpoints <thread-id> [--limit N] [--include-archived]
+ */
+function cmdThreadCheckpoints(cwd, threadId, options, raw) {
+  const checkpoints = threadManager.getThreadCheckpoints(cwd, threadId, options);
+
+  output(checkpoints, raw);
+}
+
+/**
+ * Get thread narrative summary
+ *
+ * Usage: gsd-tools thread narrative <thread-id>
+ */
+function cmdThreadNarrative(cwd, threadId, raw) {
+  const narrative = threadManager.getThreadNarrative(cwd, threadId);
+
+  if (!narrative) {
+    output({ error: 'No narrative found', thread_id: threadId, reason: 'Thread has no checkpoints yet' }, raw);
+    return;
+  }
+
+  output(narrative, raw);
+}
+
 // ─── CLI Router ───────────────────────────────────────────────────────────────
 
 async function main() {
@@ -5295,6 +5433,44 @@ async function main() {
         await cmdHandoffGenerate(cwd, checkpointId, agentType, options);
       } else {
         error('Unknown handoff subcommand. Available: generate');
+      }
+      break;
+    }
+
+    case 'thread': {
+      const subcommand = args[1];
+      if (subcommand === 'create') {
+        const phaseIdx = args.indexOf('--phase');
+        const nameIdx = args.indexOf('--name');
+        if (phaseIdx === -1) error('--phase <number> required');
+        if (nameIdx === -1) error('--name <phase-name> required');
+        const phaseNumber = args[phaseIdx + 1];
+        const phaseName = args[nameIdx + 1];
+        cmdThreadCreate(cwd, phaseNumber, phaseName, raw);
+      } else if (subcommand === 'list') {
+        const phaseIdx = args.indexOf('--phase');
+        const phaseNumber = phaseIdx !== -1 ? args[phaseIdx + 1] : null;
+        cmdThreadList(cwd, phaseNumber, raw);
+      } else if (subcommand === 'status') {
+        const threadId = args[2];
+        if (!threadId) error('thread-id required');
+        cmdThreadStatus(cwd, threadId, raw);
+      } else if (subcommand === 'checkpoints') {
+        const threadId = args[2];
+        if (!threadId) error('thread-id required');
+        const limitIdx = args.indexOf('--limit');
+        const archivedIdx = args.indexOf('--include-archived');
+        const options = {
+          limit: limitIdx !== -1 ? parseInt(args[limitIdx + 1], 10) : undefined,
+          includeArchived: archivedIdx !== -1
+        };
+        cmdThreadCheckpoints(cwd, threadId, options, raw);
+      } else if (subcommand === 'narrative') {
+        const threadId = args[2];
+        if (!threadId) error('thread-id required');
+        cmdThreadNarrative(cwd, threadId, raw);
+      } else {
+        error('Unknown thread subcommand. Available: create, list, status, checkpoints, narrative');
       }
       break;
     }
