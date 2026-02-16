@@ -21,8 +21,9 @@ const fs = require('fs');
  * Current schema version - increment when schema changes
  * Stored in SQLite user_version pragma for migration tracking
  * v2: Added error context columns (last_error, failed_step, retry_count) to agent_handoffs
+ * v3: Added thread support columns (thread_id, parent_checkpoint_id) and checkpoint_threads table
  */
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 /**
  * Initialize the GSD agents database
@@ -60,6 +61,9 @@ function initDatabase(cwd) {
   }
   if (currentVersion < 2) {
     addErrorContextColumns(db);
+  }
+  if (currentVersion < 3) {
+    addThreadSupportColumns(db);
   }
 
   return db;
@@ -173,6 +177,74 @@ function addErrorContextColumns(db) {
 
   // Set schema version to 2
   db.pragma('user_version = 2');
+}
+
+/**
+ * Migration v3: Add thread support columns and checkpoint_threads table
+ *
+ * Adds two columns to agent_handoffs for thread linking:
+ * - thread_id TEXT: UUID linking checkpoint to a thread (nullable)
+ * - parent_checkpoint_id TEXT: UUID linking checkpoint to parent (nullable)
+ *
+ * Creates checkpoint_threads table for thread metadata:
+ * - thread_id: Primary key
+ * - phase_number, phase_name: Thread identification
+ * - status: Thread state (created, active, waiting_approval, complete)
+ * - created_at, updated_at, last_activity: Timestamps
+ * - agent_sequence: JSON array of {checkpoint_id, agent_type, timestamp}
+ * - total_checkpoints: Counter for checkpoints in thread
+ * - token_usage: Total tokens used across thread
+ * - completed_at: Timestamp when thread completed
+ *
+ * Creates indexes for efficient thread queries.
+ * Uses ALTER TABLE ADD COLUMN which is safe for existing databases.
+ *
+ * @param {Database} db - Open database connection
+ */
+function addThreadSupportColumns(db) {
+  // Check if columns already exist (defensive check)
+  const columns = db.prepare('PRAGMA table_info(agent_handoffs)').all();
+  const columnNames = new Set(columns.map((c) => c.name));
+
+  if (columnNames.has('thread_id')) {
+    // Migration already applied, just update version
+    db.pragma('user_version = 3');
+    return;
+  }
+
+  // Add thread support columns to agent_handoffs
+  db.exec(`
+    ALTER TABLE agent_handoffs ADD COLUMN thread_id TEXT;
+    ALTER TABLE agent_handoffs ADD COLUMN parent_checkpoint_id TEXT;
+  `);
+
+  // Create checkpoint_threads table for thread metadata
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS checkpoint_threads (
+      thread_id TEXT PRIMARY KEY,
+      phase_number TEXT NOT NULL,
+      phase_name TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'created',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      agent_sequence TEXT NOT NULL DEFAULT '[]',
+      total_checkpoints INTEGER DEFAULT 0,
+      token_usage INTEGER DEFAULT 0,
+      last_activity TEXT NOT NULL,
+      completed_at TEXT
+    );
+  `);
+
+  // Create indexes for thread queries
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_agent_handoffs_thread
+      ON agent_handoffs(thread_id);
+    CREATE INDEX IF NOT EXISTS idx_agent_handoffs_parent
+      ON agent_handoffs(parent_checkpoint_id);
+  `);
+
+  // Set schema version to 3
+  db.pragma('user_version = 3');
 }
 
 module.exports = {

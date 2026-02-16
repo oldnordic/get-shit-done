@@ -9,6 +9,7 @@
 const Ajv = require('ajv');
 const checkpointSchemaV1 = require('../schemas/checkpoint-v1.json');
 const checkpointSchemaV2 = require('../schemas/checkpoint-v2.json');
+const checkpointSchemaV3 = require('../schemas/checkpoint-v3.json');
 
 // Create ajv instance with allErrors for comprehensive validation messages
 const ajv = new Ajv({ allErrors: true });
@@ -16,6 +17,7 @@ const ajv = new Ajv({ allErrors: true });
 // Compile the validators once for reuse
 const _validateV1 = ajv.compile(checkpointSchemaV1);
 const _validateV2 = ajv.compile(checkpointSchemaV2);
+const _validateV3 = ajv.compile(checkpointSchemaV3);
 
 /**
  * Returns the compiled ajv validator for external use.
@@ -38,6 +40,17 @@ function compileValidator() {
  */
 function compileValidatorV2() {
   return _validateV2;
+}
+
+/**
+ * Returns the compiled v3 ajv validator for external use.
+ *
+ * Use this if you need raw ajv validation results for v3 checkpoints.
+ *
+ * @returns {Function} Compiled ajv validate function for v3
+ */
+function compileValidatorV3() {
+  return _validateV3;
 }
 
 /**
@@ -132,9 +145,63 @@ function validateCheckpointV2(data) {
   return true;
 }
 
+/**
+ * Validates a checkpoint object against the checkpoint-v3 schema.
+ *
+ * V3 schema extends v2 with thread coordination fields:
+ * - thread_id (string, nullable): UUID linking checkpoint to a thread
+ * - parent_checkpoint_id (string, nullable): UUID linking checkpoint to parent
+ *
+ * Thread-based coordination enables multiple agents (researcher, planner, executor)
+ * to work on the same phase via thread_id linking, maintaining coherent narrative
+ * across agent type transitions.
+ *
+ * Throws an Error with human-readable messages if validation fails.
+ * Returns true if validation passes.
+ *
+ * @param {object} data - The checkpoint data to validate
+ * @returns {true} If validation passes
+ * @throws {Error} If validation fails, with all error messages joined by newline
+ *
+ * @example
+ *   // Valid v3 checkpoint - returns true
+ *   validateCheckpointV3({
+ *     agent_id: '123e4567-e89b-12d3-a456-426614174000',
+ *     agent_type: 'gsd-executor',
+ *     work_summary: 'Working on phase 05',
+ *     pending_tasks: ['task 2'],
+ *     context_for_resume: { task: 2 },
+ *     thread_id: 'abc123-def4-5678-90ab-cdef12345678',
+ *     parent_checkpoint_id: null
+ *   });
+ *
+ * @example
+ *   // Invalid v3 checkpoint - throws Error
+ *   validateCheckpointV3({ agent_id: 'test' });
+ *   // Error: /agent_type: must be equal to one of the allowed values
+ *   //        /work_summary: must have required property 'work_summary'
+ */
+function validateCheckpointV3(data) {
+  const valid = _validateV3(data);
+
+  if (!valid) {
+    // Format all errors into readable messages
+    const errors = _validateV3.errors.map((err) => {
+      const path = err.instancePath || 'root';
+      return `${path}: ${err.message}`;
+    });
+
+    throw new Error(`Checkpoint v3 validation failed:\n${errors.join('\n')}`);
+  }
+
+  return true;
+}
+
 module.exports = {
   compileValidator,
   compileValidatorV2,
+  compileValidatorV3,
   validateCheckpoint,
-  validateCheckpointV2
+  validateCheckpointV2,
+  validateCheckpointV3
 };
