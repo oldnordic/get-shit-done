@@ -1,0 +1,195 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://get-shit-done.dev/schemas/checkpoint-v5.json",
+  "title": "GSD Agent Checkpoint v5",
+  "description": "Checkpoint schema v5 with compaction and time travel support. Extends v4 with compaction fields (compacted_from, compacted_at, is_summary) for progressive checkpoint merging AND rollback metadata fields (rolled_back_from, rollback_branch, restored_at) for time travel debugging and exploration.",
+  "type": "object",
+  "required": ["agent_id", "agent_type", "work_summary", "pending_tasks", "context_for_resume"],
+  "properties": {
+    "checkpoint_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "agent_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "agent_type": {
+      "type": "string",
+      "enum": ["gsd-executor", "gsd-planner", "gsd-phase-researcher", "gsd-project-researcher", "gsd-verifier", "gsd-codebase-mapper", "gsd-debugger"]
+    },
+    "phase": {
+      "type": "string"
+    },
+    "plan": {
+      "type": "string"
+    },
+    "work_summary": {
+      "type": "string"
+    },
+    "pending_tasks": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "context_for_resume": {
+      "type": "object"
+    },
+    "decisions_made": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "nullable": true
+    },
+    "files_modified": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "nullable": true
+    },
+    "token_count": {
+      "type": "integer",
+      "minimum": 0,
+      "nullable": true
+    },
+    "last_error": {
+      "type": "string",
+      "nullable": true
+    },
+    "failed_step": {
+      "type": "string",
+      "nullable": true
+    },
+    "retry_count": {
+      "type": "integer",
+      "minimum": 0,
+      "nullable": true
+    },
+    "thread_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      "nullable": true
+    },
+    "parent_checkpoint_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      "nullable": true
+    },
+    "self_check": {
+      "type": "object",
+      "description": "State verification data captured at checkpoint write time. Used to validate checkpoint claims against filesystem and git reality on load.",
+      "properties": {
+        "verified_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO timestamp when verification was performed"
+        },
+        "files": {
+          "type": "array",
+          "description": "Verified file metadata for files_modified list",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string",
+                "description": "Absolute file path"
+              },
+              "exists": {
+                "type": "boolean",
+                "description": "Whether file exists at path"
+              },
+              "hash": {
+                "type": "string",
+                "description": "SHA-256 hash (full for files <=10MB, partial for larger files)"
+              },
+              "size": {
+                "type": "integer",
+                "description": "File size in bytes"
+              },
+              "mtime": {
+                "type": "integer",
+                "description": "File modification time (milliseconds since epoch)"
+              },
+              "mode": {
+                "type": "integer",
+                "description": "File mode bits (permissions)"
+              }
+            },
+            "required": ["path", "exists", "hash", "size"]
+          }
+        },
+        "git": {
+          "type": "object",
+          "description": "Git repository state at checkpoint write time",
+          "properties": {
+            "commit_hash": {
+              "type": "string",
+              "description": "Full SHA-256 commit hash"
+            },
+            "branch": {
+              "type": "string",
+              "description": "Branch name at checkpoint write time"
+            },
+            "HEAD_at_write": {
+              "type": "string",
+              "description": "HEAD commit at checkpoint write time"
+            },
+            "working_tree_clean": {
+              "type": "boolean",
+              "description": "Whether working tree was clean (no uncommitted changes)"
+            },
+            "staged_files": {
+              "type": "array",
+              "description": "List of staged files at checkpoint write time",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "required": ["verified_at", "files", "git"]
+    },
+    "compacted_from": {
+      "type": "array",
+      "description": "List of checkpoint IDs that were merged into this summary checkpoint. Only present when is_summary=true.",
+      "items": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+      },
+      "nullable": true
+    },
+    "compacted_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO timestamp when compaction occurred. Only present when is_summary=true.",
+      "nullable": true
+    },
+    "is_summary": {
+      "type": "boolean",
+      "description": "Marks this checkpoint as a summary of previous checkpoints created by compaction.",
+      "default": false
+    },
+    "rolled_back_from": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      "nullable": true,
+      "description": "If this checkpoint was created from a rollback operation, points to the source checkpoint that was rolled back to. Null for normal checkpoints."
+    },
+    "rollback_branch": {
+      "type": "string",
+      "nullable": true,
+      "description": "The branch name created for rollback exploration when this checkpoint was written during a rollback operation. Null for normal checkpoints."
+    },
+    "restored_at": {
+      "type": "string",
+      "format": "date-time",
+      "nullable": true,
+      "description": "ISO timestamp when a rollback operation restored this checkpoint's state. Null for checkpoints that haven't been rolled back to."
+    }
+  },
+  "additionalProperties": false
+}

@@ -24,8 +24,9 @@ const fs = require('fs');
  * v3: Added thread support columns (thread_id, parent_checkpoint_id) and checkpoint_threads table
  * v4: Added thread_approvals table for human-in-the-loop approval workflow
  * v5: Added self_check column to agent_handoffs for state verification
+ * v6: Added compaction columns (compacted_from, compacted_at, is_summary) to agent_handoffs
  */
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 
 /**
  * Initialize the GSD agents database
@@ -72,6 +73,9 @@ function initDatabase(cwd) {
   }
   if (currentVersion < 5) {
     addSelfCheckColumn(db);
+  }
+  if (currentVersion < 6) {
+    addCompactionColumns(db);
   }
 
   return db;
@@ -341,8 +345,44 @@ function addSelfCheckColumn(db) {
   db.pragma('user_version = 5');
 }
 
+/**
+ * Migration v6: Add compaction columns to agent_handoffs table
+ *
+ * Adds three columns for progressive checkpoint compaction:
+ * - compacted_from TEXT: JSON array of checkpoint IDs merged into this summary
+ * - compacted_at TEXT: ISO timestamp when compaction occurred
+ * - is_summary INTEGER: Boolean flag (0=false, 1=true) marking summary checkpoints
+ *
+ * Uses ALTER TABLE ADD COLUMN which is safe for existing databases.
+ * Columns are nullable to preserve existing records.
+ *
+ * @param {Database} db - Open database connection
+ */
+function addCompactionColumns(db) {
+  // Check if columns already exist (defensive check)
+  const columns = db.prepare('PRAGMA table_info(agent_handoffs)').all();
+  const columnNames = new Set(columns.map((c) => c.name));
+
+  if (columnNames.has('compacted_from')) {
+    // Migration already applied, just update version
+    db.pragma('user_version = 6');
+    return;
+  }
+
+  // Add compaction columns
+  db.exec(`
+    ALTER TABLE agent_handoffs ADD COLUMN compacted_from TEXT;
+    ALTER TABLE agent_handoffs ADD COLUMN compacted_at TEXT;
+    ALTER TABLE agent_handoffs ADD COLUMN is_summary INTEGER DEFAULT 0;
+  `);
+
+  // Set schema version to 6
+  db.pragma('user_version = 6');
+}
+
 module.exports = {
   initDatabase,
   SCHEMA_VERSION,
-  addSelfCheckColumn
+  addSelfCheckColumn,
+  addCompactionColumns
 };
