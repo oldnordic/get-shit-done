@@ -452,6 +452,61 @@ When an agent (researcher, planner, revision planner, or checker) returns a HAND
 All continuation agents use the same model profile as the original agent.
 </step>
 
+<approval_workflow>
+**APPROVAL_REQUIRED Flow for Planning Agents**
+
+When a planning agent (researcher, planner, checker) returns an APPROVAL_REQUIRED signal:
+
+**1. Detect approval signal:**
+
+```javascript
+const { parseApprovalSignal } = require('../get-shit-done/lib/handoff-signaler');
+
+function detectApprovalRequired(agentResponse) {
+  if (!agentResponse || typeof agentResponse !== 'string') {
+    return null;
+  }
+
+  if (!agentResponse.includes('## APPROVAL_REQUIRED')) {
+    return null;
+  }
+
+  const approval = parseApprovalSignal(agentResponse);
+  if (!approval) {
+    console.error('[orchestrator] APPROVAL_REQUIRED signal detected but parsing failed');
+    return null;
+  }
+
+  return approval;
+}
+```
+
+**2. Present approval to user:**
+
+```markdown
+## Approval Required: {type}
+
+**Phase:** {phase}
+**Thread:** {thread_id}
+
+{context_section}
+
+### Action Required
+{action_required_section}
+```
+
+**3. Process user response:**
+
+```javascript
+const { resumeFromApproval } = require('../lib/thread-manager');
+const result = resumeFromApproval(cwd, approval.threadId, approval.approvalId, userResponse);
+```
+
+**4. Spawn continuation agent:**
+
+Continuation agent receives approval context and continues from checkpoint.
+</approval_workflow>
+
 <offer_next>
 Output this markdown directly (not as a code block):
 

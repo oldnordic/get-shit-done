@@ -584,6 +584,68 @@ ls -1 .planning/phases/[current-phase-dir]/*-SUMMARY.md 2>/dev/null | wc -l
 All routes: `/clear` first for fresh context.
 </step>
 
+<approval_workflow>
+**APPROVAL_REQUIRED Flow for Executor Agents**
+
+When an executor agent returns an APPROVAL_REQUIRED signal:
+
+**1. Detect approval signal:**
+
+```javascript
+const { parseApprovalSignal } = require('../get-shit-done/lib/handoff-signaler');
+
+function detectApprovalRequired(agentResponse) {
+  if (!agentResponse || typeof agentResponse !== 'string') {
+    return null;
+  }
+
+  if (!agentResponse.includes('## APPROVAL_REQUIRED')) {
+    return null;
+  }
+
+  const approval = parseApprovalSignal(agentResponse);
+  if (!approval) {
+    console.error('[orchestrator] APPROVAL_REQUIRED signal detected but parsing failed');
+    return null;
+  }
+
+  return approval;
+}
+```
+
+**2. Present approval to user:**
+
+```markdown
+## Approval Required: {type}
+
+**Plan:** {phase}-{plan}
+**Thread:** {thread_id}
+
+{context_section}
+
+### Action Required
+{action_required_section}
+
+**Options:**
+- Type "approved" to continue
+- Provide feedback for issues
+```
+
+**3. Process user response:**
+
+```javascript
+const { resumeFromApproval } = require('../lib/thread-manager');
+const result = resumeFromApproval(cwd, approval.threadId, approval.approvalId, userResponse);
+```
+
+**4. Spawn continuation agent with approval context:**
+
+Continuation agent receives:
+- Previous checkpoint data
+- User approval response
+- Resume instructions based on approval type
+</approval_workflow>
+
 </process>
 
 <success_criteria>

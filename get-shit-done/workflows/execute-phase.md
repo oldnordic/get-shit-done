@@ -877,3 +877,172 @@ When an executor agent returns a HANDOFF signal:
 - Automatic recovery from token limit exhaustion
 - Zero-loss handoffs without user intervention
 </step>
+
+<step name="approval_workflow">
+**APPROVAL_REQUIRED Flow for Human-in-the-Loop Interactions**
+
+When an agent returns an APPROVAL_REQUIRED signal, the orchestrator handles the approval workflow:
+
+**1. Agent detects need for approval:**
+
+Checkpoint types requiring approval:
+- `human-verify`: User needs to verify completed work visually/functionally
+- `decision`: User needs to select an implementation option
+- `human-action`: User needs to perform a manual action (email link, 2FA code)
+
+**2. Agent calls waitForThreadApproval and returns APPROVAL_REQUIRED:**
+
+```javascript
+const { waitForThreadApproval } = require('../lib/thread-manager');
+const { generateApprovalSignal } = require('../lib/handoff-signaler');
+
+// When agent hits a checkpoint requiring approval
+const approvalData = waitForThreadApproval(cwd, threadId, {
+  checkpoint_type: 'human-verify', // or 'decision', 'human-action'
+  approval_context: {
+    what_built: 'User authentication system',
+    how_to_verify: ['Visit /login', 'Enter test credentials', 'Verify token']
+  }
+});
+
+const signal = generateApprovalSignal({
+  approvalId: approvalData.approval_id,
+  threadId: threadId,
+  checkpointId: approvalData.checkpoint_id,
+  approvalType: approvalData.approval_type,
+  context: approvalData.context
+});
+
+return signal; // Returns ## APPROVAL_REQUIRED markdown
+```
+
+**3. Orchestrator detects APPROVAL_REQUIRED signal:**
+
+```javascript
+const { parseApprovalSignal } = require('../get-shit-done/lib/handoff-signaler');
+const { resumeFromApproval, getPendingApproval } = require('../lib/thread-manager');
+
+function detectApprovalRequired(agentResponse) {
+  if (!agentResponse || typeof agentResponse !== 'string') {
+    return null;
+  }
+
+  if (!agentResponse.includes('## APPROVAL_REQUIRED')) {
+    return null;
+  }
+
+  const approval = parseApprovalSignal(agentResponse);
+  if (!approval) {
+    console.error('[orchestrator] APPROVAL_REQUIRED signal detected but parsing failed');
+    return null;
+  }
+
+  return approval;
+}
+
+// After agent task completes
+const approval = detectApprovalRequired(agentResponse);
+if (approval) {
+  // Present approval to user
+  presentApprovalForUser(approval);
+}
+```
+
+**4. Orchestrator presents approval to user:**
+
+```markdown
+## Approval Required: human-verify
+
+**Thread:** abc123-def4-5678-90ab-cdef12345678
+**Plan:** 05-02
+
+### Context
+**What was built:** User authentication system
+
+**How to verify:**
+- Visit /login
+- Enter test credentials
+- Verify token is stored correctly
+
+### Action Required
+Verify the completed work and type "approved" or describe any issues found.
+
+**Options:**
+- Type "approved" to continue
+- Provide feedback for issues
+```
+
+**5. User responds:**
+
+- `approved` - Continue to next task
+- `option-a`, `option-b`, etc. - For decision checkpoints
+- Issue description - Agent should address feedback
+- `done` - For human-action checkpoints
+
+**6. Orchestrator processes approval:**
+
+```javascript
+// After user provides response
+const result = resumeFromApproval(cwd, approval.threadId, approval.approvalId, userResponse);
+console.log('Approved at:', result.approved_at);
+```
+
+**7. Orchestrator spawns continuation agent:**
+
+```markdown
+<objective>
+Resume executing plan {plan} from task {task_number}.
+User approved previous work with response: "{user_response}".
+Continue with remaining tasks.
+</objective>
+
+<execution_context>
+@/home/feanor/.claude/get-shit-done/workflows/execute-plan.md
+@/home/feanor/.claude/get-shit-done/templates/summary.md
+</execution_context>
+
+<approval_context>
+**Previous Approval:** {approval_type}
+**User Response:** {user_response}
+**Approved At:** {approved_at}
+
+Resume from task {task_number} and continue execution.
+</approval_context>
+
+<files_to_read>
+- Plan: {phase_dir}/{plan_file}
+- State: .planning/STATE.md
+- Config: .planning/config.json
+</files_to_read>
+```
+
+**8. Continuation agent verifies and continues:**
+
+- Verify previous commits exist
+- Check if user response requires fixes
+- Continue from current task
+- Apply same deviation rules
+
+**Approval State Machine:**
+
+```
+[Thread: ACTIVE] -> waitForThreadApproval() -> [Thread: WAITING_APPROVAL]
+[Thread: WAITING_APPROVAL] -> resumeFromApproval() -> [Thread: ACTIVE]
+```
+
+**CLI Commands for Manual Approval Management:**
+
+```bash
+# List pending approvals
+node gsd-tools.js approval pending [--thread <thread-id>]
+
+# Get approval details
+node gsd-tools.js approval status <approval-id>
+
+# Approve and resume
+node gsd-tools.js approval approve <approval-id> --response "approved"
+
+# List approvals with filter
+node gsd-tools.js approval list <thread-id> [--status pending|approved|rejected]
+```
+</step>
