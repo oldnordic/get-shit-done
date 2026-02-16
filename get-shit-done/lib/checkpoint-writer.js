@@ -19,6 +19,7 @@ const { randomUUID } = require('crypto');
 const { initDatabase } = require('./database');
 const { validateCheckpointV3 } = require('./validation');
 const tokenCounter = require('./token-counter');
+const stateVerifier = require('./state-verifier');
 
 /**
  * Generates a unique checkpoint ID using crypto.randomUUID().
@@ -43,10 +44,12 @@ function generateCheckpointId() {
  * 1. Validates checkpointData against checkpoint-v3 schema
  * 2. Counts tokens from checkpoint content (before database write)
  * 3. Generates checkpoint_id if not provided
- * 4. Writes to agent_handoffs table via transaction
- * 5. Updates agent_sessions table with checkpoint metadata
- * 6. Updates checkpoint_threads table if thread_id provided
- * 7. Warns if approaching CHECKPOINT_THRESHOLD (85K tokens)
+ * 4. Verifies file claims against filesystem reality (if files_modified provided)
+ * 5. Captures git state for verification snapshot
+ * 6. Writes to agent_handoffs table via transaction
+ * 7. Updates agent_sessions table with checkpoint metadata
+ * 8. Updates checkpoint_threads table if thread_id provided
+ * 9. Warns if approaching CHECKPOINT_THRESHOLD (85K tokens)
  *
  * @param {string} cwd - Current working directory (typically process.cwd())
  * @param {Object} checkpointData - Checkpoint data object
@@ -66,7 +69,7 @@ function generateCheckpointId() {
  * @param {number} [checkpointData.retry_count] - Retry attempts (for error checkpoints)
  * @param {string} [checkpointData.thread_id] - Thread UUID (for multi-agent coordination)
  * @param {string} [checkpointData.parent_checkpoint_id] - Parent checkpoint UUID
- * @returns {{checkpoint_id: string, token_count: number|null, should_handoff: boolean}}
+ * @returns {{checkpoint_id: string, token_count: number|null, should_handoff: boolean, self_check: Object|null}}
  * @throws {Error} If validation fails or database write fails
  *
  * @example
@@ -132,6 +135,31 @@ async function writeCheckpoint(cwd, checkpointData) {
   const shouldHandoff = tokenCount !== null && tokenCount > CHECKPOINT_THRESHOLD;
   if (shouldHandoff) {
     console.error(`[checkpoint-writer] WARNING: Approaching token limit (${tokenCount} > ${CHECKPOINT_THRESHOLD})`);
+  }
+
+  // Verify file claims and capture self-check data before database write
+  // This ensures checkpoint claims accurately reflect filesystem and git reality
+  let selfCheckData = null;
+
+  if (checkpointData.files_modified && checkpointData.files_modified.length > 0) {
+    // Verify each file claim against filesystem
+    // This throws VerificationError if any file doesn't match claimed state
+    const verifiedFiles = await stateVerifier.verifyFileClaims(
+      cwd,
+      checkpointData.files_modified.map((path) => ({ path }))
+    );
+
+    // Capture git state for verification
+    const gitState = await stateVerifier.captureGitState(cwd);
+
+    // Build self-check section with verified metadata
+    selfCheckData = {
+      verified_at: new Date().toISOString(),
+      files: verifiedFiles,
+      git: gitState
+    };
+
+    console.error(`[checkpoint-writer] Verified ${verifiedFiles.length} file(s), git state: ${gitState.commit_hash.slice(0, 8)}`);
   }
 
   // Database transactional write
@@ -221,7 +249,8 @@ async function writeCheckpoint(cwd, checkpointData) {
   return {
     checkpoint_id: checkpointId,
     token_count: tokenCount,
-    should_handoff: shouldHandoff
+    should_handoff: shouldHandoff,
+    self_check: selfCheckData
   };
 }
 
@@ -245,7 +274,7 @@ async function writeCheckpoint(cwd, checkpointData) {
  * @param {string} [previousCheckpoint.plan] - Plan identifier
  * @param {Array<string>} [previousCheckpoint.decisions_made] - Previous decisions
  * @param {Array<string>} [previousCheckpoint.files_modified] - Previously modified files
- * @returns {{checkpoint_id: string, token_count: number|null, should_handoff: boolean}}
+ * @returns {{checkpoint_id: string, token_count: number|null, should_handoff: boolean, self_check: Object|null}}
  * @throws {Error} If validation fails or database write fails
  *
  * @example
