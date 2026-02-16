@@ -112,6 +112,16 @@
  *   checkpoint count <content>          Count tokens for content
  *     [--file path]
  *   checkpoint status                   Show checkpoint system status
+ *   checkpoint verify <id>              Verify checkpoint state
+ *   checkpoint repair <id>              Repair checkpoint with current state
+ *
+ *   Compaction Operations:
+ *     checkpoint compact thread <thread-id>       Compact checkpoints in thread
+ *       [--threshold N] [--keep N]               Custom threshold/recent count
+ *     checkpoint compact before <date>           Compact checkpoints before date
+ *       [--thread <id>] [--dry-run]              Optional thread filter, preview mode
+ *     checkpoint compact status <thread-id>      Check if thread needs compaction
+ *     checkpoint compact list-summaries           List all summary checkpoints
  *
  * Thread Operations:
  *   thread create --phase <N> --name <name>   Create new thread for phase
@@ -152,6 +162,7 @@ const checkpointWriter = require('../lib/checkpoint-writer');
 const { loadCheckpoint, listCheckpoints, verifyCheckpointState, repairCheckpoint } = require('../lib/checkpoint-loader');
 const { generateHandoffSignal, parseHandoffSignal } = require('../lib/handoff-signaler');
 const threadManager = require('../lib/thread-manager');
+const compactor = require('../lib/checkpoint-compactor');
 
 // ─── Model Profile Table ─────────────────────────────────────────────────────
 
@@ -4945,6 +4956,145 @@ async function cmdCheckpointRepair(cwd, checkpointId, raw) {
   }
 }
 
+// ─── Checkpoint Compaction Commands ─────────────────────────────────────────────
+
+async function cmdCheckpointCompactThread(cwd, threadId, options, raw) {
+  const result = await compactor.compactThread(cwd, threadId, options);
+
+  if (!raw) {
+    console.error('Checkpoint Compaction');
+    console.error('=====================');
+    console.error(`Thread ID: ${threadId}`);
+    console.error(`Compacted: ${result.compressed} checkpoint(s)`);
+    if (result.summary_checkpoint_id) {
+      console.error(`Summary checkpoint: ${result.summary_checkpoint_id}`);
+    }
+    if (result.archived_ids && result.archived_ids.length > 0) {
+      console.error(`Archived checkpoint(s): ${result.archived_ids.length}`);
+      result.archived_ids.forEach(id => console.error(`  - ${id}`));
+    }
+    if (result.message) {
+      console.error(`Message: ${result.message}`);
+    }
+  }
+
+  output(result, raw);
+}
+
+async function cmdCheckpointCompactBefore(cwd, dateStr, options, raw) {
+  const result = await compactor.compactCheckpointsBefore(cwd, dateStr, options);
+
+  if (!raw) {
+    if (result.dry_run) {
+      console.error('Compaction Preview (Dry Run)');
+      console.error('=============================');
+      console.error(`Cutoff date: ${result.cutoff_date}`);
+      console.error(`Threads compactable: ${result.threads_compactable}`);
+      if (result.threads && result.threads.length > 0) {
+        console.error('');
+        console.error('Threads:');
+        result.threads.forEach(t => {
+          console.error(`  ${t.thread_id}: ${t.compactable_count} checkpoint(s)`);
+        });
+      }
+      console.error('');
+      console.error('Run without --dry-run to execute compaction.');
+    } else {
+      console.error('Checkpoint Compaction Complete');
+      console.error('==============================');
+      console.error(`Cutoff date: ${result.cutoff_date}`);
+      console.error(`Total compacted: ${result.compressed_total} checkpoint(s)`);
+      console.error(`Threads compacted: ${result.threads_compacted}`);
+      if (result.summary_ids && result.summary_ids.length > 0) {
+        console.error(`Summary checkpoint(s):`);
+        result.summary_ids.forEach(id => console.error(`  - ${id}`));
+      }
+    }
+  }
+
+  output(result, raw);
+}
+
+async function cmdCheckpointCompactStatus(cwd, threadId, threshold, raw) {
+  const result = compactor.shouldCompactThread(cwd, threadId, threshold);
+
+  const recommendation = result.shouldCompact
+    ? `Thread has ${result.count} checkpoint(s), exceeding threshold of ${result.threshold}. Compaction recommended.`
+    : `Thread has ${result.count} checkpoint(s), below threshold of ${result.threshold}. No compaction needed.`;
+
+  const outputData = {
+    thread_id: threadId,
+    should_compact: result.shouldCompact,
+    count: result.count,
+    threshold: result.threshold,
+    recommendation
+  };
+
+  if (!raw) {
+    console.error('Compaction Status');
+    console.error('=================');
+    console.error(`Thread ID: ${threadId}`);
+    console.error(`Checkpoint count: ${result.count}`);
+    console.error(`Threshold: ${result.threshold}`);
+    console.error(`Should compact: ${result.shouldCompact ? 'Yes' : 'No'}`);
+    console.error('');
+    console.error(`Recommendation: ${recommendation}`);
+  }
+
+  output(outputData, raw);
+}
+
+async function cmdCheckpointListSummaries(cwd, raw) {
+  const db = initDatabase(cwd);
+
+  try {
+    const stmt = db.prepare(`
+      SELECT checkpoint_id, thread_id, compacted_at,
+             CASE WHEN compacted_from IS NULL THEN '[]'
+                  ELSE compacted_from END as compacted_from,
+             token_count, checkpointed_at
+      FROM agent_handoffs
+      WHERE is_summary = 1
+      ORDER BY compacted_at DESC
+    `);
+
+    const rows = stmt.all();
+
+    const summaries = rows.map(row => ({
+      checkpoint_id: row.checkpoint_id,
+      thread_id: row.thread_id,
+      compacted_at: row.compacted_at,
+      checkpointed_at: row.checkpointed_at,
+      source_count: row.compacted_from ? JSON.parse(row.compacted_from).length : 0,
+      token_count: row.token_count
+    }));
+
+    if (!raw) {
+      console.error('Summary Checkpoints');
+      console.error('===================');
+      console.error(`Found: ${summaries.length} summary checkpoint(s)`);
+      console.error('');
+
+      if (summaries.length === 0) {
+        console.error('No summary checkpoints found.');
+      } else {
+        summaries.forEach((s, i) => {
+          console.error(`${i + 1}. ${s.checkpoint_id}`);
+          console.error(`   Thread: ${s.thread_id}`);
+          console.error(`   Compacted at: ${s.compacted_at}`);
+          console.error(`   Source checkpoints: ${s.source_count}`);
+          console.error(`   Token count: ${s.token_count || 'N/A'}`);
+          console.error('');
+        });
+      }
+    }
+
+    output({ summaries, count: summaries.length }, raw);
+  } finally {
+    db.close();
+  }
+}
+
 async function checkAndTriggerCheckpoint(checkpointData, options = {}) {
   /**
    * Checkpoint trigger detection helper
@@ -5772,8 +5922,39 @@ async function main() {
         const checkpointId = args[2];
         if (!checkpointId) error('checkpoint-id required for repair command');
         await cmdCheckpointRepair(cwd, checkpointId, raw);
+      } else if (subcommand === 'compact') {
+        const compactSubcommand = args[2];
+        if (compactSubcommand === 'thread') {
+          const threadId = args[3];
+          if (!threadId) error('thread-id required for compact thread command');
+          const thresholdIdx = args.indexOf('--threshold');
+          const keepIdx = args.indexOf('--keep');
+          const options = {};
+          if (thresholdIdx !== -1) options.threshold = parseInt(args[thresholdIdx + 1], 10);
+          if (keepIdx !== -1) options.keepRecent = parseInt(args[keepIdx + 1], 10);
+          await cmdCheckpointCompactThread(cwd, threadId, options, raw);
+        } else if (compactSubcommand === 'before') {
+          const dateStr = args[3];
+          if (!dateStr) error('date required for compact before command');
+          const threadIdx = args.indexOf('--thread');
+          const dryRunIdx = args.indexOf('--dry-run');
+          const options = {};
+          if (threadIdx !== -1) options.threadId = args[threadIdx + 1];
+          if (dryRunIdx !== -1) options.dryRun = true;
+          await cmdCheckpointCompactBefore(cwd, dateStr, options, raw);
+        } else if (compactSubcommand === 'status') {
+          const threadId = args[3];
+          if (!threadId) error('thread-id required for compact status command');
+          const thresholdIdx = args.indexOf('--threshold');
+          const threshold = thresholdIdx !== -1 ? parseInt(args[thresholdIdx + 1], 10) : 10;
+          await cmdCheckpointCompactStatus(cwd, threadId, threshold, raw);
+        } else if (compactSubcommand === 'list-summaries') {
+          await cmdCheckpointListSummaries(cwd, raw);
+        } else {
+          error('Unknown compact subcommand. Available: thread, before, status, list-summaries');
+        }
       } else {
-        error('Unknown checkpoint subcommand. Available: init, save, write-for-agent, load, list, list-status, count, status, verify, repair');
+        error('Unknown checkpoint subcommand. Available: init, save, write-for-agent, load, list, list-status, count, status, verify, repair, compact');
       }
       break;
     }
