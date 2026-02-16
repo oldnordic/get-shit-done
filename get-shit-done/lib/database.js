@@ -23,8 +23,9 @@ const fs = require('fs');
  * v2: Added error context columns (last_error, failed_step, retry_count) to agent_handoffs
  * v3: Added thread support columns (thread_id, parent_checkpoint_id) and checkpoint_threads table
  * v4: Added thread_approvals table for human-in-the-loop approval workflow
+ * v5: Added self_check column to agent_handoffs for state verification
  */
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 
 /**
  * Initialize the GSD agents database
@@ -68,6 +69,9 @@ function initDatabase(cwd) {
   }
   if (currentVersion < 4) {
     addApprovalSupportTable(db);
+  }
+  if (currentVersion < 5) {
+    addSelfCheckColumn(db);
   }
 
   return db;
@@ -306,7 +310,39 @@ function addApprovalSupportTable(db) {
   db.pragma('user_version = 4');
 }
 
+/**
+ * Migration v5: Add self_check column to agent_handoffs table
+ *
+ * Adds one column for state verification metadata:
+ * - self_check TEXT: JSON string with verified_at, files array, git object
+ *
+ * Uses ALTER TABLE ADD COLUMN which is safe for existing databases.
+ * Column is nullable to preserve existing records.
+ *
+ * @param {Database} db - Open database connection
+ */
+function addSelfCheckColumn(db) {
+  // Check if column already exists (defensive check)
+  const columns = db.prepare('PRAGMA table_info(agent_handoffs)').all();
+  const columnNames = new Set(columns.map((c) => c.name));
+
+  if (columnNames.has('self_check')) {
+    // Migration already applied, just update version
+    db.pragma('user_version = 5');
+    return;
+  }
+
+  // Add self_check column
+  db.exec(`
+    ALTER TABLE agent_handoffs ADD COLUMN self_check TEXT;
+  `);
+
+  // Set schema version to 5
+  db.pragma('user_version = 5');
+}
+
 module.exports = {
   initDatabase,
-  SCHEMA_VERSION
+  SCHEMA_VERSION,
+  addSelfCheckColumn
 };
