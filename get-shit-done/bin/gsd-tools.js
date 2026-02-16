@@ -149,6 +149,7 @@ const { initDatabase, SCHEMA_VERSION } = require('../lib/database');
 const { validateCheckpoint } = require('../lib/validation');
 const tokenCounter = require('../lib/token-counter');
 const checkpointWriter = require('../lib/checkpoint-writer');
+const { loadCheckpoint, listCheckpoints, verifyCheckpointState, repairCheckpoint } = require('../lib/checkpoint-loader');
 const { generateHandoffSignal, parseHandoffSignal } = require('../lib/handoff-signaler');
 const threadManager = require('../lib/thread-manager');
 
@@ -4756,6 +4757,194 @@ async function cmdCheckpointStatus(cwd, raw) {
   output(result, raw);
 }
 
+// ─── Checkpoint Verification Commands ─────────────────────────────────────────────
+
+async function cmdCheckpointVerify(cwd, checkpointId, raw) {
+  if (!checkpointId) {
+    error('checkpoint-id required for verify command');
+  }
+
+  try {
+    const checkpoint = await loadCheckpoint(cwd, checkpointId, { verify: true });
+
+    const result = {
+      checkpoint_id: checkpoint.checkpoint_id,
+      agent_id: checkpoint.agent_id,
+      agent_type: checkpoint.agent_type,
+      verified: true,
+      verified_at: checkpoint.self_check?.verified_at || null,
+      files_verified: checkpoint.self_check?.files?.length || 0,
+      git_verified: !!checkpoint.self_check?.git
+    };
+
+    if (!raw) {
+      console.error('Checkpoint Verified');
+      console.error('==================');
+      console.error(`Checkpoint ID: ${checkpoint.checkpoint_id}`);
+      console.error(`Agent: ${checkpoint.agent_type} (${checkpoint.agent_id})`);
+      console.error(`Status: Verified`);
+      if (checkpoint.self_check) {
+        console.error(`Verified at: ${checkpoint.self_check.verified_at}`);
+        console.error(`Files: ${checkpoint.self_check.files?.length || 0}`);
+        console.error(`Git: ${checkpoint.self_check.git?.commit_hash?.slice(0, 8) || 'N/A'}`);
+      }
+    }
+
+    output(result, raw);
+  } catch (err) {
+    if (err.name === 'CheckpointVerificationError') {
+      const result = {
+        checkpoint_id: checkpointId,
+        verified: false,
+        mismatches: err.mismatches,
+        repair_suggestions: err.repairSuggestions
+      };
+
+      if (!raw) {
+        console.error('Checkpoint Verification Failed');
+        console.error('============================');
+        console.error(`Checkpoint ID: ${checkpointId}`);
+        console.error(`Mismatches: ${err.mismatches.length}`);
+        err.mismatches.forEach((m, i) => {
+          console.error(`  ${i + 1}. [${m.type}] ${m.path}`);
+          if (m.expected !== undefined) {
+            console.error(`     Expected: ${JSON.stringify(m.expected)}`);
+          }
+          if (m.actual !== undefined) {
+            console.error(`     Actual: ${JSON.stringify(m.actual)}`);
+          }
+        });
+        if (err.repairSuggestions.length > 0) {
+          console.error('\nRepair suggestions:');
+          err.repairSuggestions.forEach((s, i) => {
+            console.error(`  ${i + 1}. ${s}`);
+          });
+        }
+      }
+
+      output(result, raw);
+      return;
+    }
+    throw err;
+  }
+}
+
+async function cmdCheckpointListWithStatus(cwd, filters, raw) {
+  const checkpoints = await listCheckpoints(cwd, filters);
+
+  if (raw) {
+    output(checkpoints, raw);
+    return;
+  }
+
+  if (checkpoints.length === 0) {
+    console.error('No checkpoints found.');
+    return;
+  }
+
+  console.error('Checkpoints');
+  console.error('===========');
+  console.error('');
+
+  checkpoints.forEach((cp, i) => {
+    const verificationStatus = cp.verification_status === 'verified' ? 'OK' : 'UNVERIFIED';
+    console.error(`${i + 1}. ${cp.checkpoint_id}`);
+    console.error(`   Agent: ${cp.agent_type}`);
+    console.error(`   Phase/Plan: ${cp.phase || 'N/A'}/${cp.plan || 'N/A'}`);
+    console.error(`   Status: ${cp.status} | Verification: ${verificationStatus}`);
+    console.error(`   At: ${cp.checkpointed_at}`);
+    if (cp.work_summary) {
+      const summary = cp.work_summary.length > 60 ? cp.work_summary.slice(0, 60) + '...' : cp.work_summary;
+      console.error(`   Summary: ${summary}`);
+    }
+    console.error('');
+  });
+
+  output({ count: checkpoints.length, checkpoints }, raw);
+}
+
+async function cmdCheckpointRepair(cwd, checkpointId, raw) {
+  if (!checkpointId) {
+    error('checkpoint-id required for repair command');
+  }
+
+  // First, try to verify to show what's wrong
+  let verificationResult;
+  try {
+    await loadCheckpoint(cwd, checkpointId, { verify: true });
+    verificationResult = { verified: true };
+  } catch (err) {
+    if (err.name === 'CheckpointVerificationError') {
+      verificationResult = {
+        verified: false,
+        mismatches: err.mismatches,
+        repair_suggestions: err.repairSuggestions
+      };
+    } else {
+      throw err;
+    }
+  }
+
+  // Check if auto-repair is enabled
+  const autoRepair = process.env.GSD_AUTO_REPAIR === '1' || process.env.GSD_AUTO_REPAIR === 'true';
+
+  if (!autoRepair) {
+    const result = {
+      checkpoint_id: checkpointId,
+      auto_repair: false,
+      verification_result: verificationResult,
+      repair_suggestion: 'Set GSD_AUTO_REPAIR=1 environment variable to enable automatic repair'
+    };
+
+    if (!raw) {
+      console.error('Checkpoint Repair Analysis');
+      console.error('=========================');
+      console.error(`Checkpoint ID: ${checkpointId}`);
+
+      if (verificationResult.verified) {
+        console.error('Status: Checkpoint is already verified (no repair needed)');
+      } else {
+        console.error('Status: Verification failed');
+        console.error(`Mismatches: ${verificationResult.mismatches.length}`);
+        console.error('');
+        console.error('To repair this checkpoint, run:');
+        console.error(`  GSD_AUTO_REPAIR=1 node gsd-tools.js checkpoint repair ${checkpointId}`);
+      }
+    }
+
+    output(result, raw);
+    return;
+  }
+
+  // Perform repair
+  try {
+    const updated = await repairCheckpoint(cwd, checkpointId);
+
+    const result = {
+      checkpoint_id: checkpointId,
+      repaired: true,
+      new_verified_at: updated.self_check?.verified_at || null,
+      files_verified: updated.self_check?.files?.length || 0,
+      git_state: updated.self_check?.git || null
+    };
+
+    if (!raw) {
+      console.error('Checkpoint Repaired');
+      console.error('===================');
+      console.error(`Checkpoint ID: ${checkpointId}`);
+      console.error(`Repaired at: ${updated.self_check?.verified_at || 'N/A'}`);
+      console.error(`Files verified: ${updated.self_check?.files?.length || 0}`);
+      if (updated.self_check?.git) {
+        console.error(`Git commit: ${updated.self_check.git.commit_hash.slice(0, 8)}`);
+      }
+    }
+
+    output(result, raw);
+  } catch (err) {
+    error(`Failed to repair checkpoint: ${err.message}`);
+  }
+}
+
 async function checkAndTriggerCheckpoint(checkpointData, options = {}) {
   /**
    * Checkpoint trigger detection helper
@@ -5566,8 +5755,25 @@ async function main() {
         await cmdCheckpointCount(cwd, content, options, raw);
       } else if (subcommand === 'status') {
         await cmdCheckpointStatus(cwd, raw);
+      } else if (subcommand === 'verify') {
+        const checkpointId = args[2];
+        if (!checkpointId) error('checkpoint-id required for verify command');
+        await cmdCheckpointVerify(cwd, checkpointId, raw);
+      } else if (subcommand === 'list-status') {
+        const filters = {};
+        const agentIdx = args.indexOf('--agent-id');
+        const threadIdx = args.indexOf('--thread-id');
+        const statusIdx = args.indexOf('--status');
+        if (agentIdx !== -1) filters.agent_id = args[agentIdx + 1];
+        if (threadIdx !== -1) filters.thread_id = args[threadIdx + 1];
+        if (statusIdx !== -1) filters.status = args[statusIdx + 1];
+        await cmdCheckpointListWithStatus(cwd, filters, raw);
+      } else if (subcommand === 'repair') {
+        const checkpointId = args[2];
+        if (!checkpointId) error('checkpoint-id required for repair command');
+        await cmdCheckpointRepair(cwd, checkpointId, raw);
       } else {
-        error('Unknown checkpoint subcommand. Available: init, save, write-for-agent, load, list, count, status');
+        error('Unknown checkpoint subcommand. Available: init, save, write-for-agent, load, list, list-status, count, status, verify, repair');
       }
       break;
     }
