@@ -1,0 +1,269 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://get-shit-done/schemas/progress.json",
+  "title": "GSD Progress Tracking Schema",
+  "description": "Schema for progress tracking in GSD system - tracks task completion, phase progress, and checkpoint events",
+  "type": "object",
+  "definitions": {
+    "TaskProgress": {
+      "type": "object",
+      "description": "Individual task progress record",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique identifier for the task progress record (UUID)",
+          "format": "uuid"
+        },
+        "phase": {
+          "type": "string",
+          "description": "Phase identifier (e.g., '08', '08-real-world-feature')",
+          "pattern": "^[0-9]+(-[a-z-]+)?$"
+        },
+        "plan": {
+          "type": "string",
+          "description": "Plan identifier (e.g., '01', '08-01')",
+          "pattern": "^[0-9]+(-[0-9]+)?$"
+        },
+        "task_name": {
+          "type": "string",
+          "description": "Name of the task being tracked",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "status": {
+          "type": "string",
+          "description": "Current status of the task",
+          "enum": ["pending", "in_progress", "completed", "blocked", "failed", "skipped"]
+        },
+        "started_at": {
+          "type": "string",
+          "description": "ISO timestamp when task started",
+          "format": "date-time",
+          "nullable": true
+        },
+        "completed_at": {
+          "type": "string",
+          "description": "ISO timestamp when task completed",
+          "format": "date-time",
+          "nullable": true
+        },
+        "token_count": {
+          "type": "integer",
+          "description": "Estimated token usage for this task",
+          "minimum": 0,
+          "default": 0
+        },
+        "agent_id": {
+          "type": "string",
+          "description": "ID of the agent executing this task",
+          "nullable": true
+        },
+        "checkpoint_id": {
+          "type": "string",
+          "description": "Associated checkpoint ID if task was resumed",
+          "nullable": true
+        },
+        "error_message": {
+          "type": "string",
+          "description": "Error message if task failed",
+          "nullable": true
+        },
+        "retry_count": {
+          "type": "integer",
+          "description": "Number of retry attempts for this task",
+          "minimum": 0,
+          "default": 0
+        },
+        "metadata": {
+          "type": "object",
+          "description": "Additional task metadata",
+          "additionalProperties": true,
+          "default": {}
+        }
+      },
+      "required": ["id", "phase", "plan", "task_name", "status"],
+      "additionalProperties": false
+    },
+    "PhaseProgress": {
+      "type": "object",
+      "description": "Phase-level progress summary",
+      "properties": {
+        "phase": {
+          "type": "string",
+          "description": "Phase identifier (e.g., '08', '08-real-world-feature')",
+          "pattern": "^[0-9]+(-[a-z-]+)?$"
+        },
+        "phase_name": {
+          "type": "string",
+          "description": "Human-readable phase name",
+          "nullable": true
+        },
+        "total_plans": {
+          "type": "integer",
+          "description": "Total number of plans in this phase",
+          "minimum": 0,
+          "default": 0
+        },
+        "completed_plans": {
+          "type": "integer",
+          "description": "Number of completed plans in this phase",
+          "minimum": 0,
+          "default": 0
+        },
+        "total_tasks": {
+          "type": "integer",
+          "description": "Total number of tasks across all plans in this phase",
+          "minimum": 0,
+          "default": 0
+        },
+        "completed_tasks": {
+          "type": "integer",
+          "description": "Number of completed tasks in this phase",
+          "minimum": 0,
+          "default": 0
+        },
+        "blocked_tasks": {
+          "type": "integer",
+          "description": "Number of blocked tasks in this phase",
+          "minimum": 0,
+          "default": 0
+        },
+        "progress_percentage": {
+          "type": "number",
+          "description": "Progress percentage (0-100)",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 0
+        },
+        "started_at": {
+          "type": "string",
+          "description": "ISO timestamp when phase started",
+          "format": "date-time",
+          "nullable": true
+        },
+        "completed_at": {
+          "type": "string",
+          "description": "ISO timestamp when phase completed",
+          "format": "date-time",
+          "nullable": true
+        },
+        "total_token_usage": {
+          "type": "integer",
+          "description": "Total token usage across all tasks in phase",
+          "minimum": 0,
+          "default": 0
+        },
+        "estimated_remaining_tokens": {
+          "type": "integer",
+          "description": "Estimated tokens remaining to complete phase",
+          "minimum": 0,
+          "nullable": true
+        }
+      },
+      "required": ["phase"],
+      "additionalProperties": false
+    },
+    "CheckpointLog": {
+      "type": "object",
+      "description": "Checkpoint event log entry",
+      "properties": {
+        "checkpoint_id": {
+          "type": "string",
+          "description": "Checkpoint ID (UUID)",
+          "format": "uuid"
+        },
+        "timestamp": {
+          "type": "string",
+          "description": "ISO timestamp when checkpoint was written",
+          "format": "date-time"
+        },
+        "phase": {
+          "type": "string",
+          "description": "Phase identifier at checkpoint time",
+          "nullable": true
+        },
+        "plan": {
+          "type": "string",
+          "description": "Plan identifier at checkpoint time",
+          "nullable": true
+        },
+        "token_count": {
+          "type": "integer",
+          "description": "Token count at checkpoint time",
+          "minimum": 0
+        },
+        "reason": {
+          "type": "string",
+          "description": "Reason for checkpoint (token_limit, checkpoint_task, error, etc.)",
+          "enum": ["token_limit", "checkpoint_task", "error", "human_action", "decision", "completion", "manual"]
+        },
+        "agent_type": {
+          "type": "string",
+          "description": "Type of agent that wrote the checkpoint",
+          "nullable": true
+        },
+        "agent_id": {
+          "type": "string",
+          "description": "ID of agent that wrote the checkpoint",
+          "nullable": true
+        },
+        "pending_tasks": {
+          "type": "string",
+          "description": "JSON string of pending tasks at checkpoint time",
+          "nullable": true
+        },
+        "resumed_at": {
+          "type": "string",
+          "description": "ISO timestamp when checkpoint was resumed (null if not resumed)",
+          "format": "date-time",
+          "nullable": true
+        }
+      },
+      "required": ["checkpoint_id", "timestamp", "token_count", "reason"],
+      "additionalProperties": false
+    },
+    "ProgressMetric": {
+      "type": "object",
+      "description": "Progress metric for analytics",
+      "properties": {
+        "metric_id": {
+          "type": "string",
+          "description": "Unique metric ID",
+          "format": "uuid"
+        },
+        "phase": {
+          "type": "string",
+          "description": "Phase identifier"
+        },
+        "metric_type": {
+          "type": "string",
+          "description": "Type of metric",
+          "enum": ["velocity", "token_efficiency", "completion_rate", "error_rate", "stall_detection"]
+        },
+        "metric_value": {
+          "type": "number",
+          "description": "Metric value"
+        },
+        "metric_unit": {
+          "type": "string",
+          "description": "Unit of measurement",
+          "enum": ["tasks_per_minute", "tokens_per_task", "percentage", "count", "minutes", "tokens"],
+          "nullable": true
+        },
+        "recorded_at": {
+          "type": "string",
+          "description": "ISO timestamp when metric was recorded",
+          "format": "date-time"
+        },
+        "metadata": {
+          "type": "object",
+          "description": "Additional metric context",
+          "additionalProperties": true,
+          "default": {}
+        }
+      },
+      "required": ["metric_id", "phase", "metric_type", "metric_value", "recorded_at"],
+      "additionalProperties": false
+    }
+  }
+}
