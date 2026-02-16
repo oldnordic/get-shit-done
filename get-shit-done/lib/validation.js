@@ -10,14 +10,17 @@ const Ajv = require('ajv');
 const checkpointSchemaV1 = require('../schemas/checkpoint-v1.json');
 const checkpointSchemaV2 = require('../schemas/checkpoint-v2.json');
 const checkpointSchemaV3 = require('../schemas/checkpoint-v3.json');
+const checkpointSchemaV4 = require('../schemas/checkpoint-v4.json');
 
 // Create ajv instance with allErrors for comprehensive validation messages
-const ajv = new Ajv({ allErrors: true });
+// and format validation for date-time strings
+const ajv = new Ajv({ allErrors: true, formats: { 'date-time': true } });
 
 // Compile the validators once for reuse
 const _validateV1 = ajv.compile(checkpointSchemaV1);
 const _validateV2 = ajv.compile(checkpointSchemaV2);
 const _validateV3 = ajv.compile(checkpointSchemaV3);
+const _validateV4 = ajv.compile(checkpointSchemaV4);
 
 /**
  * Returns the compiled ajv validator for external use.
@@ -51,6 +54,17 @@ function compileValidatorV2() {
  */
 function compileValidatorV3() {
   return _validateV3;
+}
+
+/**
+ * Returns the compiled v4 ajv validator for external use.
+ *
+ * Use this if you need raw ajv validation results for v4 checkpoints.
+ *
+ * @returns {Function} Compiled ajv validate function for v4
+ */
+function compileValidatorV4() {
+  return _validateV4;
 }
 
 /**
@@ -197,11 +211,71 @@ function validateCheckpointV3(data) {
   return true;
 }
 
+/**
+ * Validates a checkpoint object against the checkpoint-v4 schema.
+ *
+ * V4 schema extends v3 with state verification fields:
+ * - self_check (object, nullable): Verification metadata including:
+ *   - verified_at: ISO timestamp of verification
+ *   - files: Array of verified file metadata (path, exists, hash, size, mtime)
+ *   - git: Git repository state (commit_hash, branch, HEAD_at_write, working_tree_clean, staged_files)
+ *
+ * State verification ensures checkpoint claims accurately reflect filesystem
+ * and repository reality, preventing state drift corruption.
+ *
+ * Throws an Error with human-readable messages if validation fails.
+ * Returns true if validation passes.
+ *
+ * @param {object} data - The checkpoint data to validate
+ * @returns {true} If validation passes
+ * @throws {Error} If validation fails, with all error messages joined by newline
+ *
+ * @example
+ *   // Valid v4 checkpoint - returns true
+ *   validateCheckpointV4({
+ *     agent_id: '123e4567-e89b-12d3-a456-426614174000',
+ *     agent_type: 'gsd-executor',
+ *     work_summary: 'Working on phase 06',
+ *     pending_tasks: ['task 2'],
+ *     context_for_resume: { task: 2 },
+ *     thread_id: 'abc123-def4-5678-90ab-cdef12345678',
+ *     parent_checkpoint_id: null,
+ *     self_check: {
+ *       verified_at: '2026-02-16T08:00:00Z',
+ *       files: [{ path: '/path/to/file.js', exists: true, hash: 'abc123...', size: 1234 }],
+ *       git: { commit_hash: 'def456...', branch: 'main', HEAD_at_write: 'def456...', working_tree_clean: true, staged_files: [] }
+ *     }
+ *   });
+ *
+ * @example
+ *   // Invalid v4 checkpoint - throws Error
+ *   validateCheckpointV4({ agent_id: 'test' });
+ *   // Error: /agent_type: must be equal to one of the allowed values
+ *   //        /work_summary: must have required property 'work_summary'
+ */
+function validateCheckpointV4(data) {
+  const valid = _validateV4(data);
+
+  if (!valid) {
+    // Format all errors into readable messages
+    const errors = _validateV4.errors.map((err) => {
+      const path = err.instancePath || 'root';
+      return `${path}: ${err.message}`;
+    });
+
+    throw new Error(`Checkpoint v4 validation failed:\n${errors.join('\n')}`);
+  }
+
+  return true;
+}
+
 module.exports = {
   compileValidator,
   compileValidatorV2,
   compileValidatorV3,
+  compileValidatorV4,
   validateCheckpoint,
   validateCheckpointV2,
-  validateCheckpointV3
+  validateCheckpointV3,
+  validateCheckpointV4
 };
