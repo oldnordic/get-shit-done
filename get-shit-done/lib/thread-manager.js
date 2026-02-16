@@ -36,13 +36,44 @@ const ThreadStatus = {
 };
 
 /**
+ * Approval status enum
+ *
+ * Approval requests progress through these states:
+ * - pending: Approval requested, waiting for user response
+ * - approved: User approved the request, thread can continue
+ * - rejected: User rejected the request
+ */
+const ApprovalStatus = {
+  PENDING: 'pending',
+  APPROVED: 'approved',
+  REJECTED: 'rejected'
+};
+
+/**
+ * Approval type enum
+ *
+ * Maps to checkpoint types that require human interaction:
+ * - human-verify: User needs to verify completed work
+ * - decision: User needs to make a decision between options
+ * - human-action: User needs to perform a manual action
+ */
+const ApprovalType = {
+  HUMAN_VERIFY: 'human-verify',
+  DECISION: 'decision',
+  HUMAN_ACTION: 'human-action'
+};
+
+/**
  * Valid thread status transitions
  *
  * Defines which status changes are allowed to prevent invalid state changes.
  * For example, a thread cannot go from 'complete' back to 'active'.
+ *
+ * Note: CREATED can go directly to WAITING_APPROVAL for cases where the
+ * first checkpoint requires approval before any work is committed.
  */
 const ValidTransitions = {
-  [ThreadStatus.CREATED]: [ThreadStatus.ACTIVE, ThreadStatus.COMPLETE],
+  [ThreadStatus.CREATED]: [ThreadStatus.ACTIVE, ThreadStatus.WAITING_APPROVAL, ThreadStatus.COMPLETE],
   [ThreadStatus.ACTIVE]: [ThreadStatus.WAITING_APPROVAL, ThreadStatus.COMPLETE],
   [ThreadStatus.WAITING_APPROVAL]: [ThreadStatus.ACTIVE, ThreadStatus.COMPLETE],
   [ThreadStatus.COMPLETE]: [] // Terminal state
@@ -391,13 +422,284 @@ function getThreadNarrative(cwd, threadId) {
   }
 }
 
+/**
+ * Creates an approval request and transitions thread to waiting_approval state.
+ *
+ * Generates a UUID for the approval, inserts a record into thread_approvals,
+ * and transitions the thread to WAITING_APPROVAL status. Returns a signal
+ * object for orchestrator detection.
+ *
+ * @param {string} cwd - Current working directory
+ * @param {string} threadId - Thread UUID
+ * @param {Object} checkpointData - Checkpoint data containing approval context
+ * @param {string} [checkpointData.checkpoint_type] - Type of checkpoint (maps to approval_type)
+ * @param {Object} [checkpointData.approval_context] - Context data for approval request
+ * @param {string} [checkpointData.checkpoint_id] - Checkpoint ID (optional, generates if missing)
+ * @returns {Object} Approval signal object with type, thread_id, approval_id, approval_type, context
+ * @throws {Error} If database insert fails or thread not found
+ *
+ * @example
+ * const signal = waitForThreadApproval(process.cwd(), threadId, {
+ *   checkpoint_type: 'human-verify',
+ *   approval_context: {
+ *     what_built: 'Test UI component',
+ *     how_to_verify: ['Visit /test', 'Click button', 'Check output']
+ *   }
+ * });
+ * console.log('Approval signal:', signal);
+ */
+function waitForThreadApproval(cwd, threadId, checkpointData) {
+  const db = initDatabase(cwd);
+
+  try {
+    const approvalId = randomUUID();
+    const now = new Date().toISOString();
+
+    // Extract approval type from checkpoint data
+    // Map checkpoint types to approval types
+    const checkpointType = checkpointData.checkpoint_type || 'human-verify';
+    let approvalType = checkpointType;
+    if (checkpointType === 'checkpoint:human-verify') {
+      approvalType = ApprovalType.HUMAN_VERIFY;
+    } else if (checkpointType === 'checkpoint:decision') {
+      approvalType = ApprovalType.DECISION;
+    } else if (checkpointType === 'checkpoint:human-action') {
+      approvalType = ApprovalType.HUMAN_ACTION;
+    }
+
+    // Extract or generate checkpoint ID
+    const checkpointId = checkpointData.checkpoint_id || randomUUID();
+
+    // Extract approval context (JSON string for storage)
+    const contextData = checkpointData.approval_context || {};
+
+    // Insert approval record
+    const insertApproval = db.prepare(`
+      INSERT INTO thread_approvals (
+        approval_id, thread_id, checkpoint_id, approval_type,
+        context_data, created_at, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    insertApproval.run(
+      approvalId,
+      threadId,
+      checkpointId,
+      approvalType,
+      JSON.stringify(contextData),
+      now,
+      ApprovalStatus.PENDING
+    );
+
+    // Transition thread to waiting_approval
+    transitionThreadStatus(db, threadId, ThreadStatus.WAITING_APPROVAL);
+
+    // Return approval signal for orchestrator detection
+    return {
+      type: 'approval_required',
+      thread_id: threadId,
+      approval_id: approvalId,
+      checkpoint_id: checkpointId,
+      approval_type: approvalType,
+      context: contextData,
+      created_at: now
+    };
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Processes an approval response and resumes thread activity.
+ *
+ * Updates the approval record with user response and approved timestamp,
+ * then transitions the thread back to ACTIVE status.
+ *
+ * @param {string} cwd - Current working directory
+ * @param {string} threadId - Thread UUID
+ * @param {string} approvalId - Approval UUID
+ * @param {string} userResponse - User's response to the approval request
+ * @returns {Object} Result object with approval_id, thread_id, user_response, approved_at
+ * @throws {Error} If approval not found, already processed, or database update fails
+ *
+ * @example
+ * const result = resumeFromApproval(process.cwd(), threadId, approvalId, 'approved');
+ * console.log('Approved at:', result.approved_at);
+ */
+function resumeFromApproval(cwd, threadId, approvalId, userResponse) {
+  const db = initDatabase(cwd);
+
+  try {
+    const now = new Date().toISOString();
+
+    // Update approval record
+    const updateApproval = db.prepare(`
+      UPDATE thread_approvals
+      SET status = ?, user_response = ?, approved_at = ?
+      WHERE approval_id = ? AND status = ?
+    `);
+
+    const result = updateApproval.run(ApprovalStatus.APPROVED, userResponse, now, approvalId, ApprovalStatus.PENDING);
+
+    if (result.changes === 0) {
+      throw new Error(
+        `Approval ${approvalId} not found or already processed. ` +
+        `Only pending approvals can be approved.`
+      );
+    }
+
+    // Transition thread back to active
+    transitionThreadStatus(db, threadId, ThreadStatus.ACTIVE);
+
+    return {
+      approval_id: approvalId,
+      thread_id: threadId,
+      user_response: userResponse,
+      approved_at: now
+    };
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Retrieves the pending approval for a thread.
+ *
+ * Queries thread_approvals for a pending approval associated with the
+ * given thread. Returns null if no pending approval exists.
+ *
+ * @param {string} cwd - Current working directory
+ * @param {string} threadId - Thread UUID
+ * @returns {Object|null} Approval object with parsed context_data, or null
+ *
+ * @example
+ * const approval = getPendingApproval(process.cwd(), threadId);
+ * if (approval) {
+ *   console.log('Pending approval:', approval.approval_id);
+ *   console.log('Context:', approval.context);
+ * }
+ */
+function getPendingApproval(cwd, threadId) {
+  const db = initDatabase(cwd);
+
+  try {
+    const selectApproval = db.prepare(`
+      SELECT * FROM thread_approvals
+      WHERE thread_id = ? AND status = ?
+      ORDER BY created_at DESC
+      LIMIT 1
+    `);
+
+    const row = selectApproval.get(threadId, ApprovalStatus.PENDING);
+
+    if (!row) {
+      return null;
+    }
+
+    // Parse context_data JSON
+    let contextData = {};
+    try {
+      contextData = JSON.parse(row.context_data || '{}');
+    } catch {
+      contextData = {};
+    }
+
+    return {
+      approval_id: row.approval_id,
+      thread_id: row.thread_id,
+      checkpoint_id: row.checkpoint_id,
+      approval_type: row.approval_type,
+      context: contextData,
+      created_at: row.created_at,
+      status: row.status,
+      user_response: row.user_response,
+      approved_at: row.approved_at
+    };
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Lists approvals for a thread with optional filtering.
+ *
+ * Supports filtering by status and including resolved approvals.
+ * Returns approvals ordered by creation date (newest first).
+ *
+ * @param {string} cwd - Current working directory
+ * @param {string} threadId - Thread UUID
+ * @param {Object} options - Query options
+ * @param {string} [options.status] - Filter by status (pending, approved, rejected)
+ * @param {boolean} [options.includeResolved=false] - Include non-pending approvals
+ * @returns {Array} Array of approval objects with parsed context_data
+ *
+ * @example
+ * // Get all pending approvals
+ * const pending = listApprovals(process.cwd(), threadId, { status: 'pending' });
+ *
+ * // Get all approvals including resolved
+ * const all = listApprovals(process.cwd(), threadId, { includeResolved: true });
+ */
+function listApprovals(cwd, threadId, options = {}) {
+  const db = initDatabase(cwd);
+
+  try {
+    const { status, includeResolved = false } = options;
+
+    let query = 'SELECT * FROM thread_approvals WHERE thread_id = ?';
+    const params = [threadId];
+
+    if (status) {
+      query += ' AND status = ?';
+      params.push(status);
+    } else if (!includeResolved) {
+      query += " AND status = 'pending'";
+    }
+
+    query += ' ORDER BY created_at DESC';
+
+    const selectApprovals = db.prepare(query);
+    const rows = selectApprovals.all(...params);
+
+    // Parse context_data for each row
+    return rows.map(row => {
+      let contextData = {};
+      try {
+        contextData = JSON.parse(row.context_data || '{}');
+      } catch {
+        contextData = {};
+      }
+
+      return {
+        approval_id: row.approval_id,
+        thread_id: row.thread_id,
+        checkpoint_id: row.checkpoint_id,
+        approval_type: row.approval_type,
+        context: contextData,
+        created_at: row.created_at,
+        status: row.status,
+        user_response: row.user_response,
+        approved_at: row.approved_at
+      };
+    });
+  } finally {
+    db.close();
+  }
+}
+
 module.exports = {
   ThreadStatus,
   ValidTransitions,
+  ApprovalStatus,
+  ApprovalType,
   createThread,
   getThread,
   updateThreadMetadata,
   transitionThreadStatus,
   getThreadCheckpoints,
-  getThreadNarrative
+  getThreadNarrative,
+  waitForThreadApproval,
+  resumeFromApproval,
+  getPendingApproval,
+  listApprovals
 };

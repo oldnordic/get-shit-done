@@ -22,8 +22,9 @@ const fs = require('fs');
  * Stored in SQLite user_version pragma for migration tracking
  * v2: Added error context columns (last_error, failed_step, retry_count) to agent_handoffs
  * v3: Added thread support columns (thread_id, parent_checkpoint_id) and checkpoint_threads table
+ * v4: Added thread_approvals table for human-in-the-loop approval workflow
  */
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 /**
  * Initialize the GSD agents database
@@ -64,6 +65,9 @@ function initDatabase(cwd) {
   }
   if (currentVersion < 3) {
     addThreadSupportColumns(db);
+  }
+  if (currentVersion < 4) {
+    addApprovalSupportTable(db);
   }
 
   return db;
@@ -245,6 +249,61 @@ function addThreadSupportColumns(db) {
 
   // Set schema version to 3
   db.pragma('user_version = 3');
+}
+
+/**
+ * Migration v4: Add thread_approvals table for human-in-the-loop workflow
+ *
+ * Creates thread_approvals table to track approval requests:
+ * - approval_id: Primary key UUID
+ * - thread_id: Foreign key to checkpoint_threads
+ * - checkpoint_id: Foreign key to agent_handoffs
+ * - approval_type: Type of approval (human-verify, decision, human-action)
+ * - context_data: JSON string with approval context
+ * - created_at: Timestamp when approval was requested
+ * - status: Current status (pending, approved, rejected)
+ * - user_response: User's response to approval request
+ * - approved_at: Timestamp when approval was processed
+ *
+ * Indexes for efficient queries by thread_id and status.
+ *
+ * @param {Database} db - Open database connection
+ */
+function addApprovalSupportTable(db) {
+  // Check if table already exists (defensive check)
+  const tables = db.prepare(`
+    SELECT name FROM sqlite_master
+    WHERE type='table' AND name='thread_approvals'
+  `).all();
+
+  if (tables.length > 0) {
+    // Migration already applied, just update version
+    db.pragma('user_version = 4');
+    return;
+  }
+
+  // Create thread_approvals table
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS thread_approvals (
+      approval_id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL,
+      checkpoint_id TEXT NOT NULL,
+      approval_type TEXT NOT NULL,
+      context_data TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      user_response TEXT,
+      approved_at TEXT,
+      FOREIGN KEY (thread_id) REFERENCES checkpoint_threads(thread_id),
+      FOREIGN KEY (checkpoint_id) REFERENCES agent_handoffs(checkpoint_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_thread_approvals_thread
+      ON thread_approvals(thread_id, status);
+  `);
+
+  // Set schema version to 4
+  db.pragma('user_version = 4');
 }
 
 module.exports = {
