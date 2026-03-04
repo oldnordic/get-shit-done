@@ -1,0 +1,270 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://get-shit-done.dev/schemas/trace-v1.json",
+  "title": "Execution Trace Log v1",
+  "description": "Append-only trace log for reproducible AI agent execution. Every decision, tool call, and outcome is recorded for auditability and replayability. This is what vendors avoid because it exposes parameter inefficiency.",
+  "type": "object",
+  "required": ["run_id", "step_id", "agent_type", "timestamp"],
+  "properties": {
+    "run_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      "description": "Unique run identifier. All steps in one execution share this ID."
+    },
+    "step_id": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Sequential step number within run. Monotonically increasing."
+    },
+    "parent_step_id": {
+      "type": "integer",
+      "nullable": true,
+      "description": "For subagent steps: parent orchestrator step that spawned this agent"
+    },
+    "agent_type": {
+      "type": "string",
+      "enum": ["orchestrator", "executor", "planner", "verifier", "researcher", "specialist"],
+      "description": "Type of agent executing this step"
+    },
+    "agent_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      "description": "Unique agent instance identifier (UUID)"
+    },
+    "model_id": {
+      "type": "string",
+      "description": "Model that executed this step (e.g., 'claude-opus-4-6', 'llama-3-70b', 'qwen-2.5-7b')"
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO 8601 timestamp when step started"
+    },
+    "step_type": {
+      "type": "string",
+      "enum": ["decision", "tool_call", "handoff", "completion", "error"],
+      "description": "Type of step being recorded"
+    },
+    "decision": {
+      "type": "object",
+      "description": "For decision steps: what was chosen and why",
+      "properties": {
+        "intent": {
+          "type": "string",
+          "description": "What the agent was trying to accomplish"
+        },
+        "plan_step": {
+          "type": "string",
+          "description": "Which step in the plan this decision relates to"
+        },
+        "choice": {
+          "type": "string",
+          "description": "What was chosen"
+        },
+        "why": {
+          "type": "string",
+          "description": "Rationale for this choice"
+        },
+        "alternatives": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "option": { "type": "string" },
+              "rejected_reason": { "type": "string" }
+            }
+          },
+          "description": "Alternatives considered and why they were rejected"
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Confidence score (0-1). Low confidence may require human intervention."
+        },
+        "sources_queried": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "What external sources were queried to inform this decision (Magellan, llmgrep, etc.)"
+        }
+      }
+    },
+    "tool_call": {
+      "type": "object",
+      "description": "For tool_call steps: what tool was invoked",
+      "properties": {
+        "tool_name": {
+          "type": "string",
+          "description": "Name of tool called (Read, Write, Edit, Bash, Grep, magellan, llmgrep, etc.)"
+        },
+        "args_hash": {
+          "type": "string",
+          "description": "SHA-256 hash of arguments (for deduplication and replay)"
+        },
+        "args": {
+          "type": "object",
+          "description": "Actual arguments passed to tool"
+        },
+        "result_hash": {
+          "type": "string",
+          "description": "SHA-256 hash of result (for change detection)"
+        },
+        "result": {
+          "type": "object",
+          "description": "Result returned by tool (may be truncated for large outputs)"
+        },
+        "latency_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Tool execution time in milliseconds"
+        },
+        "success": {
+          "type": "boolean",
+          "description": "Whether the tool call succeeded"
+        },
+        "error": {
+          "type": "string",
+          "description": "Error message if tool call failed"
+        }
+      }
+    },
+    "handoff": {
+      "type": "object",
+      "description": "For handoff steps: structured handover data",
+      "properties": {
+        "handoff_type": {
+          "type": "string",
+          "enum": ["token_limit", "checkpoint", "approval", "completion", "error"],
+          "description": "Reason for handoff"
+        },
+        "to_agent_type": {
+          "type": "string",
+          "description": "Type of agent to receive handoff (null if unknown)"
+        },
+        "checkpoint_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+          "description": "Checkpoint ID for resumption"
+        },
+        "state_snapshot": {
+          "type": "object",
+          "description": "Current state at handoff time",
+          "properties": {
+            "goal": { "type": "string" },
+            "tasks_completed": { "type": "array", "items": { "type": "string" } },
+            "tasks_pending": { "type": "array", "items": { "type": "string" } },
+            "files_modified": { "type": "array", "items": { "type": "string" } },
+            "commits": { "type": "array", "items": { "type": "string" } },
+            "decisions_made": { "type": "array", "items": { "type": "string" } },
+            "current_position": { "type": "string" },
+            "graph_seeds": {
+              "type": "object",
+              "description": "Graph query seeds for context reconstruction",
+              "properties": {
+                "entry_points": { "type": "array", "items": { "type": "string" } },
+                "files_modified": { "type": "array", "items": { "type": "string" } },
+                "symbols": { "type": "array", "items": { "type": "string" } }
+              }
+            }
+          }
+        },
+        "next_actions": {
+          "type": "array",
+          "items": { "type": "string" },
+          "minItems": 1,
+          "maxItems": 3,
+          "description": "Next 1-3 deterministic actions for continuation agent"
+        },
+        "risks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "risk": { "type": "string" },
+              "mitigation": { "type": "string" }
+            }
+          },
+          "description": "Known risks and mitigations for continuation"
+        }
+      }
+    },
+    "token_usage": {
+      "type": "object",
+      "description": "Token usage for this step",
+      "properties": {
+        "tokens_in": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Input tokens consumed"
+        },
+        "tokens_out": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Output tokens generated"
+        },
+        "total_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Total tokens for this step"
+        },
+        "cache_hit": {
+          "type": "boolean",
+          "description": "Whether result was served from cache (context caching)"
+        }
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["file_created", "file_modified", "diff", "benchmark", "citation", "screenshot"]
+          },
+          "path": { "type": "string" },
+          "hash": { "type": "string" },
+          "size_bytes": { "type": "integer" },
+          "reference": { "type": "string" }
+        }
+      },
+      "description": "Artifacts produced in this step"
+    },
+    "metrics": {
+      "type": "object",
+      "description": "Performance metrics for this step",
+      "properties": {
+        "latency_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Step execution time in milliseconds"
+        },
+        "cost_usd": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Estimated cost in USD"
+        }
+      }
+    },
+    "error": {
+      "type": "object",
+      "description": "For error steps: error details",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["tool_error", "validation_error", "context_exceeded", "permission_error", "unknown"]
+        },
+        "message": { "type": "string" },
+        "recoverable": {
+          "type": "boolean",
+          "description": "Whether error is recoverable"
+        },
+        "retry_attempt": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Retry attempt number"
+        }
+      }
+    }
+  }
+}

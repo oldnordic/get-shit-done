@@ -25,8 +25,10 @@ const fs = require('fs');
  * v4: Added thread_approvals table for human-in-the-loop approval workflow
  * v5: Added self_check column to agent_handoffs for state verification
  * v6: Added compaction columns (compacted_from, compacted_at, is_summary) to agent_handoffs
+ * v7: Added entry_points column to agent_handoffs for graph-based context boundary queries
+ * v8: Added trace logging tables (trace_runs, trace_events, trace_decisions, trace_artifacts) for auditability
  */
-const SCHEMA_VERSION = 6;
+const SCHEMA_VERSION = 8;
 
 /**
  * Initialize the GSD agents database
@@ -76,6 +78,12 @@ function initDatabase(cwd) {
   }
   if (currentVersion < 6) {
     addCompactionColumns(db);
+  }
+  if (currentVersion < 7) {
+    addEntryPointsColumn(db);
+  }
+  if (currentVersion < 8) {
+    addTraceLoggingTables(db);
   }
 
   return db;
@@ -380,9 +388,185 @@ function addCompactionColumns(db) {
   db.pragma('user_version = 6');
 }
 
+/**
+ * Migration v7: Add entry_points column to agent_handoffs table
+ *
+ * Adds one column for graph-based context boundary queries:
+ * - entry_points TEXT: JSON array of entry point symbols (functions, classes)
+ *
+ * Entry points are used by magellan to find reachable code and determine
+ * precise files to read when resuming from a checkpoint.
+ *
+ * Uses ALTER TABLE ADD COLUMN which is safe for existing databases.
+ * Column is nullable to preserve existing records.
+ */
+function addEntryPointsColumn(db) {
+  const columns = db.prepare('PRAGMA table_info(agent_handoffs)').all();
+  const columnNames = new Set(columns.map((c) => c.name));
+
+  if (columnNames.has('entry_points')) {
+    // Migration already applied, just update version
+    db.pragma('user_version = 7');
+    return;
+  }
+
+  // Add entry_points column
+  db.exec(`
+    ALTER TABLE agent_handoffs ADD COLUMN entry_points TEXT;
+  `);
+
+  // Set schema version to 7
+  db.pragma('user_version = 7');
+}
+
+/**
+ * Migration v8: Add trace logging tables for complete auditability
+ *
+ * Creates four new tables for structured handover and replayability:
+ * - trace_runs: Run metadata (run_id, agent_type, model, start/end time, aggregates)
+ * - trace_events: Append-only event log (step_id, type, tool, tokens, latency)
+ * - trace_decisions: Decision records (intent, choice, alternatives, confidence)
+ * - trace_artifacts: Artifact index (files, diffs, benchmarks, citations)
+ *
+ * This enables:
+ * - Reproducible runs (replay from trace)
+ * - Regression detection (compare decisions across runs)
+ * - Cost analysis (true cost per outcome, not "model score")
+ * - Small model efficiency (query trace instead of full context)
+ *
+ * @param {Database} db - Open database connection
+ */
+function addTraceLoggingTables(db) {
+  // Check if tables already exist
+  const tables = db.prepare(`
+    SELECT name FROM sqlite_master
+    WHERE type='table' AND name='trace_runs'
+  `).all();
+
+  if (tables.length > 0) {
+    db.pragma('user_version = 8');
+    return;
+  }
+
+  // trace_runs: Run metadata and aggregate statistics
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS trace_runs (
+      run_id TEXT PRIMARY KEY,
+      parent_run_id TEXT,
+      agent_type TEXT NOT NULL,
+      agent_id TEXT NOT NULL,
+      model_id TEXT NOT NULL,
+      phase TEXT,
+      plan TEXT,
+      started_at TEXT NOT NULL,
+      completed_at TEXT,
+      status TEXT NOT NULL DEFAULT 'running',
+      total_steps INTEGER DEFAULT 0,
+      total_tokens_in INTEGER DEFAULT 0,
+      total_tokens_out INTEGER DEFAULT 0,
+      total_latency_ms INTEGER DEFAULT 0,
+      total_cost_usd REAL DEFAULT 0,
+      checkpoint_id TEXT,
+      handoff_count INTEGER DEFAULT 0,
+      error_count INTEGER DEFAULT 0,
+      FOREIGN KEY (parent_run_id) REFERENCES trace_runs(run_id),
+      FOREIGN KEY (checkpoint_id) REFERENCES agent_handoffs(checkpoint_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_trace_runs_parent
+      ON trace_runs(parent_run_id);
+    CREATE INDEX IF NOT EXISTS idx_trace_runs_status
+      ON trace_runs(status);
+    CREATE INDEX IF NOT EXISTS idx_trace_runs_phase_plan
+      ON trace_runs(phase, plan);
+  `);
+
+  // trace_events: Append-only event log
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS trace_events (
+      event_id TEXT PRIMARY KEY,
+      run_id TEXT NOT NULL,
+      step_id INTEGER NOT NULL,
+      parent_step_id INTEGER,
+      timestamp TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      data TEXT NOT NULL,
+      tokens_in INTEGER DEFAULT 0,
+      tokens_out INTEGER DEFAULT 0,
+      latency_ms INTEGER DEFAULT 0,
+      success INTEGER DEFAULT 1,
+      error_message TEXT,
+      FOREIGN KEY (run_id) REFERENCES trace_runs(run_id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_trace_events_run_step
+      ON trace_events(run_id, step_id);
+    CREATE INDEX IF NOT EXISTS idx_trace_events_type
+      ON trace_events(event_type);
+    CREATE INDEX IF NOT EXISTS idx_trace_events_timestamp
+      ON trace_events(timestamp);
+  `);
+
+  // trace_decisions: Decision records with full audit trail
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS trace_decisions (
+      decision_id TEXT PRIMARY KEY,
+      run_id TEXT NOT NULL,
+      step_id INTEGER NOT NULL,
+      timestamp TEXT NOT NULL,
+      intent TEXT NOT NULL,
+      plan_step TEXT,
+      choice TEXT NOT NULL,
+      why TEXT NOT NULL,
+      alternatives TEXT,
+      confidence REAL,
+      sources_queried TEXT,
+      FOREIGN KEY (run_id) REFERENCES trace_runs(run_id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_trace_decisions_run
+      ON trace_decisions(run_id);
+    CREATE INDEX IF NOT EXISTS idx_trace_decisions_step
+      ON trace_decisions(step_id);
+    CREATE INDEX IF NOT EXISTS idx_trace_decisions_confidence
+      ON trace_decisions(confidence);
+  `);
+
+  // trace_artifacts: Artifact index for reproducibility
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS trace_artifacts (
+      artifact_id TEXT PRIMARY KEY,
+      run_id TEXT NOT NULL,
+      step_id INTEGER NOT NULL,
+      timestamp TEXT NOT NULL,
+      artifact_type TEXT NOT NULL,
+      path TEXT,
+      hash TEXT,
+      size_bytes INTEGER,
+      reference TEXT,
+      metadata TEXT,
+      FOREIGN KEY (run_id) REFERENCES trace_runs(run_id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_trace_artifacts_run
+      ON trace_artifacts(run_id);
+    CREATE INDEX IF NOT EXISTS idx_trace_artifacts_type
+      ON trace_artifacts(artifact_type);
+    CREATE INDEX IF NOT EXISTS idx_trace_artifacts_path
+      ON trace_artifacts(path);
+    CREATE INDEX IF NOT EXISTS idx_trace_artifacts_hash
+      ON trace_artifacts(hash);
+  `);
+
+  // Set schema version to 8
+  db.pragma('user_version = 8');
+}
+
 module.exports = {
   initDatabase,
   SCHEMA_VERSION,
   addSelfCheckColumn,
-  addCompactionColumns
+  addCompactionColumns,
+  addEntryPointsColumn,
+  addTraceLoggingTables
 };

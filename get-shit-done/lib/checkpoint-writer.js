@@ -20,6 +20,22 @@ const { initDatabase } = require('./database');
 const { validateCheckpointV3 } = require('./validation');
 const tokenCounter = require('./token-counter');
 const stateVerifier = require('./state-verifier');
+const graphHelper = require('./checkpoint-graph-helper');
+let traceLogger = null;
+
+// Lazy load TraceLogger to avoid circular dependencies
+function getTraceLogger() {
+  if (!traceLogger) {
+    try {
+      const { TraceLogger } = require('./trace-logger');
+      traceLogger = TraceLogger;
+    } catch (err) {
+      // Trace logger not available - this is okay for backward compatibility
+      console.error('[checkpoint-writer] TraceLogger not available, skipping trace logging');
+    }
+  }
+  return traceLogger;
+}
 
 /**
  * Generates a unique checkpoint ID using crypto.randomUUID().
@@ -69,6 +85,9 @@ function generateCheckpointId() {
  * @param {number} [checkpointData.retry_count] - Retry attempts (for error checkpoints)
  * @param {string} [checkpointData.thread_id] - Thread UUID (for multi-agent coordination)
  * @param {string} [checkpointData.parent_checkpoint_id] - Parent checkpoint UUID
+ * @param {string} [checkpointData.run_id] - Trace run ID for structured handover
+ * @param {string} [checkpointData.model_id] - Model ID for trace logging
+ * @param {number} [checkpointData.step_id] - Step ID for trace logging
  * @returns {{checkpoint_id: string, token_count: number|null, should_handoff: boolean, self_check: Object|null}}
  * @throws {Error} If validation fails or database write fails
  *
@@ -162,6 +181,31 @@ async function writeCheckpoint(cwd, checkpointData) {
     console.error(`[checkpoint-writer] Verified ${verifiedFiles.length} file(s), git state: ${gitState.commit_hash.slice(0, 8)}`);
   }
 
+  // Capture graph query seeds for context boundary reconstruction on resume
+  // This allows resuming agents to query exact files needed without full snapshots
+  let graphSeeds = null;
+  if (checkpointData.files_modified && checkpointData.files_modified.length > 0) {
+    try {
+      const workContext = {
+        files_modified: checkpointData.files_modified,
+        entry_points: checkpointData.entry_points || checkpointData.context_for_resume?.entry_points || [],
+        phase: checkpointData.phase,
+        plan: checkpointData.plan
+      };
+      graphSeeds = await graphHelper.captureQuerySeeds(cwd, workContext);
+      console.error(`[checkpoint-writer] Captured graph seeds: ${graphSeeds.files_modified.length} files, graph_available=${graphSeeds.graph_available}`);
+    } catch (graphErr) {
+      // Don't fail checkpoint if graph capture fails
+      console.error(`[checkpoint-writer] Graph seed capture failed: ${graphErr.message}`);
+    }
+  }
+
+  // Merge graph seeds into context_for_resume for resume
+  const enhancedContext = {
+    ...(checkpointData.context_for_resume || {}),
+    graph_query_seeds: graphSeeds
+  };
+
   // Database transactional write
   const db = initDatabase(cwd);
 
@@ -172,10 +216,10 @@ async function writeCheckpoint(cwd, checkpointData) {
         INSERT INTO agent_handoffs (
           checkpoint_id, agent_id, agent_type, phase, plan,
           checkpointed_at, work_summary, pending_tasks, context_for_resume,
-          decisions_made, files_modified, token_count, status,
+          decisions_made, files_modified, entry_points, token_count, status,
           resumed_at, resumed_by_agent_id, last_error, failed_step, retry_count,
           thread_id, parent_checkpoint_id, self_check
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
 
       insertHandoff.run(
@@ -187,9 +231,10 @@ async function writeCheckpoint(cwd, checkpointData) {
         checkpointedAt,
         checkpoint.work_summary,
         JSON.stringify(checkpoint.pending_tasks),
-        JSON.stringify(checkpoint.context_for_resume),
+        JSON.stringify(enhancedContext),  // Use enhanced context with graph seeds
         checkpoint.decisions_made ? JSON.stringify(checkpoint.decisions_made) : null,
         checkpoint.files_modified ? JSON.stringify(checkpoint.files_modified) : null,
+        checkpoint.entry_points ? JSON.stringify(checkpoint.entry_points) : null,
         tokenCount,
         'active',
         null, // resumed_at
@@ -246,6 +291,122 @@ async function writeCheckpoint(cwd, checkpointData) {
   } finally {
     db.close();
   }
+
+  // ─── Trace Logging Integration ────────────────────────────────────────────────────────
+  // If run_id is provided, log checkpoint event to trace database
+  // This enables structured handover, regression detection, and cost analysis
+  if (checkpointData.run_id) {
+    const TraceLogger = getTraceLogger();
+    if (TraceLogger) {
+      let trace = null;
+      try {
+        trace = new TraceLogger(cwd, {
+          run_id: checkpointData.run_id,
+          agent_id: checkpointData.agent_id,
+          agent_type: checkpointData.agent_type,
+          model_id: checkpointData.model_id || 'unknown',
+          phase: checkpointData.phase,
+          plan: checkpointData.plan
+        });
+
+        // Log checkpoint event with all relevant context
+        trace.logEvent('checkpoint', {
+          checkpoint_id: checkpointId,
+          token_count: tokenCount,
+          should_handoff: shouldHandoff,
+          files_modified_count: checkpointData.files_modified?.length || 0,
+          pending_tasks_count: checkpointData.pending_tasks?.length || 0,
+          work_summary: checkpointData.work_summary?.substring(0, 200) || '',
+          has_self_check: !!selfCheckData,
+          thread_id: checkpointData.thread_id,
+          parent_checkpoint_id: checkpointData.parent_checkpoint_id
+        });
+
+        // Log as artifact for reproducibility
+        trace.logArtifact('checkpoint', {
+          reference: checkpointId,
+          metadata: {
+            agent_type: checkpointData.agent_type,
+            phase: checkpointData.phase,
+            plan: checkpointData.plan,
+            token_count: tokenCount,
+            files_modified: checkpointData.files_modified || []
+          }
+        });
+
+        // If this is a handoff checkpoint, log the handoff event
+        if (shouldHandoff) {
+          trace.logEvent('handoff', {
+            checkpoint_id: checkpointId,
+            reason: 'token_limit',
+            token_count: tokenCount,
+            threshold: tokenCounter.CHECKPOINT_THRESHOLD
+          });
+
+          // Create handover contract for orchestrator
+          const { enqueueHandoff } = require('./orchestrator');
+          const { generateHandover } = require('./handover-contract');
+
+          const handover = generateHandover({
+            from_agent_id: checkpointData.agent_id,
+            from_agent_type: checkpointData.agent_type,
+            model_id: checkpointData.model_id || 'unknown',
+            run_id: checkpointData.run_id,
+            step_id: checkpointData.step_id || 0,
+            handoff_type: 'token_limit',
+            goal: checkpointData.work_summary || 'Continue from checkpoint',
+            what_was_tried: [{
+              attempt: 'Batch execution',
+              outcome: 'token_limit_reached',
+              reason: `Token count (${tokenCount}) exceeded threshold (${tokenCounter.CHECKPOINT_THRESHOLD})`
+            }],
+            state_snapshot: {
+              position: `Phase ${checkpointData.phase}, Plan ${checkpointData.plan}`,
+              tasks: {
+                completed: [], // Would be populated from checkpoint history
+                current: { task: 'Resume from checkpoint', status: 'pending' },
+                pending: checkpointData.pending_tasks || []
+              },
+              files: checkpointData.files_modified || [],
+              commits: [], // Would be populated from git history
+              decisions: checkpointData.decisions_made?.map(d => ({ decision: d })) || [],
+              graph_context: graphSeeds ? {
+                method: 'magellan_reachable',
+                entry_points: checkpointData.entry_points || [],
+                files_modified: checkpointData.files_modified || []
+              } : null,
+              verification: selfCheckData
+            },
+            next_actions: [{
+              action: 'resume_from_checkpoint',
+              command: 'load_checkpoint',
+              params: { checkpoint_id: checkpointId }
+            }],
+            constraints: [],
+            risks: [],
+            unknowns: []
+          });
+
+          // Enqueue handoff for orchestrator processing
+          try {
+            const queueResult = enqueueHandoff(cwd, handover);
+            console.error(`[checkpoint-writer] Handoff enqueued: ${queueResult.handoff_id?.slice(0, 8)}... (priority: ${queueResult.priority})`);
+          } catch (enqueueErr) {
+            console.error(`[checkpoint-writer] Failed to enqueue handoff: ${enqueueErr.message}`);
+          }
+        }
+
+        console.error(`[checkpoint-writer] Trace logged: run=${checkpointData.run_id.slice(0, 8)}... event=checkpoint`);
+      } catch (traceErr) {
+        console.error(`[checkpoint-writer] Trace logging failed: ${traceErr.message}`);
+      } finally {
+        if (trace) {
+          trace.close();
+        }
+      }
+    }
+  }
+  // ───────────────────────────────────────────────────────────────────────────────────────
 
   return {
     checkpoint_id: checkpointId,

@@ -50,6 +50,14 @@
       },
       "nullable": true
     },
+    "entry_points": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Entry point symbols (functions, classes) for graph-based context boundary queries. Used by magellan to find reachable code and determine precise files to read on resume.",
+      "nullable": true
+    },
     "token_count": {
       "type": "integer",
       "minimum": 0,

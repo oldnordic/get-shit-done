@@ -53,8 +53,38 @@ Check if spawned as continuation agent:
 
 ```bash
 if [ -n "$RESUME_CHECKPOINT_ID" ]; then
-  CHECKPOINT=$(node ~/.claude/get-shit-done/bin/gsd-tools.js checkpoint load "$RESUME_CHECKPOINT_ID")
+  # Load checkpoint data
+  CHECKPOINT=$(node ~/.claude/get-shit-done/bin/gsd-tools.js checkpoint load "$RESUME_CHECKPOINT_ID" --raw)
+
   # Extract context_for_resume and restore state
+  COMPLETED_TASKS=$(echo "$CHECKPOINT" | jq -r '.context_for_resume.completed_tasks // []')
+  CURRENT_TASK=$(echo "$CHECKPOINT" | jq -r '.context_for_resume.current_task // 1')
+
+  # Check if graph query seeds available for precise context boundary
+  HAS_GRAPH_SEEDS=$(echo "$CHECKPOINT" | jq -r '.context_for_resume.graph_query_seeds // null')
+
+  if [ "$HAS_GRAPH_SEEDS" != "null" ]; then
+    # Query graph for exact files to read (much faster than full repo)
+    BOUNDARY=$(node ~/.claude/get-shit-done/bin/gsd-tools.js graph boundary "$RESUME_CHECKPOINT_ID" --raw)
+    FILES_TO_READ=$(echo "$BOUNDARY" | jq -r '.files_to_read[]')
+
+    echo "=== Graph Context Boundary ==="
+    echo "Files to read: $(echo "$FILES_TO_READ" | wc -l)"
+    echo "$FILES_TO_READ"
+
+    # Read only the files from boundary for context
+    for file in $FILES_TO_READ; do
+      echo "=== Reading: $file ==="
+      cat "$file"
+    done
+  else
+    # No graph seeds - read all files from files_modified
+    MODIFIED_FILES=$(echo "$CHECKPOINT" | jq -r '.files_modified[] // empty')
+    for file in $MODIFIED_FILES; do
+      echo "=== Reading: $file ==="
+      cat "$file"
+    done
+  fi
 fi
 ```
 </step>
@@ -252,9 +282,21 @@ When spawned as continuation agent (resume_checkpoint_id in init):
 ```javascript
 if (INIT.resume_checkpoint_id) {
   const checkpoint = await loadCheckpoint(cwd, INIT.resume_checkpoint_id);
+
   // Resume from checkpoint.context_for_resume
   currentTask = checkpoint.context_for_resume.current_task;
   completedTasks = checkpoint.context_for_resume.completed_tasks;
+
+  // Check for graph query seeds for precise context boundary
+  if (checkpoint.context_for_resume.graph_query_seeds) {
+    const boundary = await queryContextBoundary(cwd, checkpoint.context_for_resume.graph_query_seeds);
+
+    // Read only files from boundary (much faster than full repo)
+    for (const file of boundary.files_to_read) {
+      const content = await readFile(path.join(cwd, file));
+      // Use for context...
+    }
+  }
 }
 ```
 
@@ -312,9 +354,19 @@ If spawned as continuation agent (`<completed_tasks>` in prompt):
 
 1. Verify previous commits exist: `git log --oneline -5`
 2. DO NOT redo completed tasks
-3. Start from resume point in prompt
-4. Handle based on checkpoint type: after human-action → verify it worked; after human-verify → continue; after decision → implement selected option
-5. If another checkpoint hit → return with ALL completed tasks (previous + new)
+3. Query graph boundary if available (see check_resume_checkpoint step)
+4. Start from resume point in prompt
+5. Handle based on checkpoint type: after human-action → verify it worked; after human-verify → continue; after decision → implement selected option
+6. If another checkpoint hit → return with ALL completed tasks (previous + new)
+
+**Graph Boundary Query:**
+```bash
+# Check if graph seeds available in checkpoint
+node gsd-tools.js checkpoint load <checkpoint-id> --raw | jq '.context_for_resume.graph_query_seeds'
+
+# If exists, get precise file list
+node gsd-tools.js graph boundary <checkpoint-id>
+```
 </continuation_handling>
 
 <tdd_execution>

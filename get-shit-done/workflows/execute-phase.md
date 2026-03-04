@@ -308,18 +308,25 @@ Next agent should resume from task {current}
        Load checkpoint: node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js checkpoint load --plan \"{plan_path}\"
        </checkpoint_data>
 
+       <graph_boundary>
+       Query graph boundary: node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js graph boundary \"{checkpoint_id}\"
+       Read the returned files_to_read list for precise context.
+       </graph_boundary>
+
        <files_to_read>
+       - Graph boundary result (files_to_read from graph boundary command)
        - Plan: {phase_dir}/{plan_file}
        - State: .planning/STATE.md
        - Config: .planning/config.json (if exists)
        </files_to_read>
 
        <resume_instructions>
-       1. Load checkpoint data (completed_tasks, current_task, commits)
-       2. Skip tasks in completed_tasks list
-       3. Start execution from current_task
-       4. Track NEW commits separately from checkpoint commits
-       5. Apply same context batching rules (~50% threshold)
+       1. **First: Query graph boundary and read files_to_read** - this is your precise context
+       2. Load checkpoint data (completed_tasks, current_task, commits)
+       3. Skip tasks in completed_tasks list
+       4. Start execution from current_task
+       5. Track NEW commits separately from checkpoint commits
+       6. Apply same context batching rules (~50% threshold)
        </resume_instructions>
 
        <success_criteria>
@@ -930,7 +937,24 @@ When an executor agent returns a HANDOFF signal:
 
    Parse JSON for: `checkpoint_data` with all resume fields.
 
-3. **Generate continuation prompt**:
+3. **Query graph boundary for precise context** (if available):
+   ```bash
+   # Check if graph query seeds exist in checkpoint
+   HAS_SEEDS=$(echo "$INIT" | jq -r '.checkpoint_data.context_for_resume.graph_query_seeds // null')
+
+   if [ "$HAS_SEEDS" != "null" ]; then
+     # Query graph for exact files to read
+     BOUNDARY=$(node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js graph boundary "${checkpointId}" --raw)
+     FILES_TO_READ=$(echo "$BOUNDARY" | jq -r '.files_to_read[]')
+     CONTEXT_METHOD=$(echo "$BOUNDARY" | jq -r '.metadata.method')
+   else
+     # Fallback to files_modified list
+     FILES_TO_READ=$(echo "$INIT" | jq -r '.checkpoint_data.files_modified[]')
+     CONTEXT_METHOD="basic"
+   fi
+   ```
+
+4. **Generate continuation prompt**:
 
    ```markdown
    <continuation_context>
@@ -956,17 +980,25 @@ When an executor agent returns a HANDOFF signal:
    {contextForResume}
    ```
 
+   ### Graph Context Boundary
+   **Method:** {CONTEXT_METHOD}
+   **Files to read:** {count}
+
+   The following files contain all the context you need to resume work. Read these files first before asking questions:
+   {FILES_TO_READ_LIST}
+
    ### Decisions Made
    {decisionsMade}
 
-   ### Files Modified
+   ### Files Modified (previous batch)
    {filesModified}
    </continuation_context>
 
    <resume_instructions>
-   1. Verify commits from completed_tasks exist
-   2. Continue from current_task (do not repeat completed work)
-   3. Apply same deviation rules (auto-fix bugs, missing critical functionality)
+   1. **Read the files listed in Graph Context Boundary above** - these contain all the code context you need
+   2. Verify commits from completed_tasks exist
+   3. Continue from current_task (do not repeat completed work)
+   4. Apply same deviation rules (auto-fix bugs, missing critical functionality)
    4. Check token budget before expensive operations
    5. Write next checkpoint when approaching 50% context again
    </resume_instructions>

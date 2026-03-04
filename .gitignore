@@ -10,6 +10,7 @@ commands.html
 
 # Build artifacts (committed to npm, not git)
 hooks/dist/
+hooks/
 
 # Animation assets
 animation/
@@ -19,3 +20,14 @@ animation/
 reports/
 RAILROAD_ARCHITECTURE.md
 .planning/
+
+# Examples and scripts (not needed for graph indexing)
+examples/
+scripts/
+
+# Test module (temporary testing code)
+test-module/
+
+# Magellan graph database (local only)
+.codemep/
+.codemcp/

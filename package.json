@@ -1,9 +1,9 @@
 {
-  "name": "get-shit-done-cc",
-  "version": "1.18.0",
-  "description": "A meta-prompting, context engineering and spec-driven development system for Claude Code, OpenCode and Gemini by TÂCHES.",
+  "name": "pathfinder",
+  "version": "2.0.0",
+  "description": "Graph-aware agent handoff system using code graph analysis for precise context assembly.",
   "bin": {
-    "get-shit-done-cc": "bin/install.js"
+    "pathfinder": "get-shit-done/bin/pathfinder-tools.js"
   },
   "files": [
     "bin",
@@ -14,24 +14,26 @@
     "scripts"
   ],
   "keywords": [
-    "claude",
-    "claude-code",
     "ai",
-    "meta-prompting",
+    "agent",
+    "checkpoint",
     "context-engineering",
-    "spec-driven-development",
-    "gemini",
-    "gemini-cli"
+    "code-graph",
+    "magellan",
+    "llmgrep",
+    "mirage",
+    "forge",
+    "handoff"
   ],
-  "author": "TÂCHES",
+  "author": "Based on GSD by TÂCHES",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/glittercowboy/get-shit-done.git"
+    "url": "git+https://github.com/YOUR_USERNAME/pathfinder.git"
   },
-  "homepage": "https://github.com/glittercowboy/get-shit-done",
+  "homepage": "https://github.com/YOUR_USERNAME/pathfinder",
   "bugs": {
-    "url": "https://github.com/glittercowboy/get-shit-done/issues"
+    "url": "https://github.com/YOUR_USERNAME/pathfinder/issues"
   },
   "engines": {
     "node": ">=16.7.0"
@@ -47,6 +49,6 @@
   "scripts": {
     "build:hooks": "node scripts/build-hooks.js",
     "prepublishOnly": "npm run build:hooks",
-    "test": "node --test get-shit-done/bin/gsd-tools.test.js"
+    "test": "node get-shit-done/lib/forge-service.test.js && node get-shit-done/lib/smart-context.test.js && node get-shit-done/lib/checkpoint-loader-smart.test.js"
   }
 }
