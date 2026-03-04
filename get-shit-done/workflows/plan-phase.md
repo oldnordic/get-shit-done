@@ -5,28 +5,31 @@ Create executable phase prompts (PLAN.md files) for a roadmap phase with integra
 <required_reading>
 Read all files referenced by the invoking prompt's execution_context before starting.
 
-@/home/feanor/.claude/get-shit-done/references/ui-brand.md
+@~/.claude/get-shit-done/references/ui-brand.md
 </required_reading>
 
 <process>
 
 ## 1. Initialize
 
-Load all context in one call (include file contents to avoid redundant reads):
+Load all context in one call (paths only to minimize orchestrator context):
 
 ```bash
-INIT=$(node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js init plan-phase "$PHASE" --include state,roadmap,requirements,context,research,verification,uat)
+INIT=$(node "$HOME/.claude/get-shit-done/bin/gsd-tools.cjs" init plan-phase "$PHASE")
+if [[ "$INIT" == @file:* ]]; then INIT=$(cat "${INIT#@file:}"); fi
 ```
 
-Parse JSON for: `researcher_model`, `planner_model`, `checker_model`, `research_enabled`, `plan_checker_enabled`, `commit_docs`, `phase_found`, `phase_dir`, `phase_number`, `phase_name`, `phase_slug`, `padded_phase`, `has_research`, `has_context`, `has_plans`, `plan_count`, `planning_exists`, `roadmap_exists`.
+Parse JSON for: `researcher_model`, `planner_model`, `checker_model`, `research_enabled`, `plan_checker_enabled`, `nyquist_validation_enabled`, `commit_docs`, `phase_found`, `phase_dir`, `phase_number`, `phase_name`, `phase_slug`, `padded_phase`, `has_research`, `has_context`, `has_plans`, `plan_count`, `planning_exists`, `roadmap_exists`, `phase_req_ids`.
 
-**File contents (from --include):** `state_content`, `roadmap_content`, `requirements_content`, `context_content`, `research_content`, `verification_content`, `uat_content`. These are null if files don't exist.
+**File paths (for <files_to_read> blocks):** `state_path`, `roadmap_path`, `requirements_path`, `context_path`, `research_path`, `verification_path`, `uat_path`. These are null if files don't exist.
 
 **If `planning_exists` is false:** Error — run `/gsd:new-project` first.
 
 ## 2. Parse and Normalize Arguments
 
-Extract from $ARGUMENTS: phase number (integer or decimal like `2.1`), flags (`--research`, `--skip-research`, `--gaps`, `--skip-verify`).
+Extract from $ARGUMENTS: phase number (integer or decimal like `2.1`), flags (`--research`, `--skip-research`, `--gaps`, `--skip-verify`, `--prd <filepath>`).
+
+Extract `--prd <filepath>` from $ARGUMENTS. If present, set PRD_FILE to the filepath.
 
 **If no phase number:** Detect next unplanned phase from roadmap.
 
@@ -40,18 +43,118 @@ mkdir -p ".planning/phases/${padded_phase}-${phase_slug}"
 ## 3. Validate Phase
 
 ```bash
-PHASE_INFO=$(node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js roadmap get-phase "${PHASE}")
+PHASE_INFO=$(node "$HOME/.claude/get-shit-done/bin/gsd-tools.cjs" roadmap get-phase "${PHASE}")
 ```
 
 **If `found` is false:** Error with available phases. **If `found` is true:** Extract `phase_number`, `phase_name`, `goal` from JSON.
 
+## 3.5. Handle PRD Express Path
+
+**Skip if:** No `--prd` flag in arguments.
+
+**If `--prd <filepath>` provided:**
+
+1. Read the PRD file:
+```bash
+PRD_CONTENT=$(cat "$PRD_FILE" 2>/dev/null)
+if [ -z "$PRD_CONTENT" ]; then
+  echo "Error: PRD file not found: $PRD_FILE"
+  exit 1
+fi
+```
+
+2. Display banner:
+```
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ GSD ► PRD EXPRESS PATH
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Using PRD: {PRD_FILE}
+Generating CONTEXT.md from requirements...
+```
+
+3. Parse the PRD content and generate CONTEXT.md. The orchestrator should:
+   - Extract all requirements, user stories, acceptance criteria, and constraints from the PRD
+   - Map each to a locked decision (everything in the PRD is treated as a locked decision)
+   - Identify any areas the PRD doesn't cover and mark as "Claude's Discretion"
+   - Create CONTEXT.md in the phase directory
+
+4. Write CONTEXT.md:
+```markdown
+# Phase [X]: [Name] - Context
+
+**Gathered:** [date]
+**Status:** Ready for planning
+**Source:** PRD Express Path ({PRD_FILE})
+
+<domain>
+## Phase Boundary
+
+[Extracted from PRD — what this phase delivers]
+
+</domain>
+
+<decisions>
+## Implementation Decisions
+
+{For each requirement/story/criterion in the PRD:}
+### [Category derived from content]
+- [Requirement as locked decision]
+
+### Claude's Discretion
+[Areas not covered by PRD — implementation details, technical choices]
+
+</decisions>
+
+<specifics>
+## Specific Ideas
+
+[Any specific references, examples, or concrete requirements from PRD]
+
+</specifics>
+
+<deferred>
+## Deferred Ideas
+
+[Items in PRD explicitly marked as future/v2/out-of-scope]
+[If none: "None — PRD covers phase scope"]
+
+</deferred>
+
+---
+
+*Phase: XX-name*
+*Context gathered: [date] via PRD Express Path*
+```
+
+5. Commit:
+```bash
+node "$HOME/.claude/get-shit-done/bin/gsd-tools.cjs" commit "docs(${padded_phase}): generate context from PRD" --files "${phase_dir}/${padded_phase}-CONTEXT.md"
+```
+
+6. Set `context_content` to the generated CONTEXT.md content and continue to step 5 (Handle Research).
+
+**Effect:** This completely bypasses step 4 (Load CONTEXT.md) since we just created it. The rest of the workflow (research, planning, verification) proceeds normally with the PRD-derived context.
+
 ## 4. Load CONTEXT.md
 
-Use `context_content` from init JSON (already loaded via `--include context`).
+**Skip if:** PRD express path was used (CONTEXT.md already created in step 3.5).
 
-**CRITICAL:** Use `context_content` from INIT — pass to researcher, planner, checker, and revision agents.
+Check `context_path` from init JSON.
 
-If `context_content` is not null, display: `Using phase context from: ${PHASE_DIR}/*-CONTEXT.md`
+If `context_path` is not null, display: `Using phase context from: ${context_path}`
+
+**If `context_path` is null (no CONTEXT.md exists):**
+
+Use AskUserQuestion:
+- header: "No context"
+- question: "No CONTEXT.md found for Phase {X}. Plans will use research and requirements only — your design preferences won't be included. Continue or capture context first?"
+- options:
+  - "Continue without context" — Plan using research + requirements only
+  - "Run discuss-phase first" — Capture design decisions before planning
+
+If "Continue without context": Proceed to step 5.
+If "Run discuss-phase first": Display `/gsd:discuss-phase {X}` and exit workflow.
 
 ## 5. Handle Research
 
@@ -73,11 +176,7 @@ Display banner:
 ### Spawn gsd-phase-researcher
 
 ```bash
-PHASE_DESC=$(node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js roadmap get-phase "${PHASE}" | jq -r '.section')
-# Use requirements_content from INIT (already loaded via --include requirements)
-REQUIREMENTS=$(echo "$INIT" | jq -r '.requirements_content // empty' | grep -A100 "## Requirements" | head -50)
-STATE_SNAP=$(node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js state-snapshot)
-# Extract decisions from state-snapshot JSON: jq '.decisions[] | "\(.phase): \(.summary) - \(.rationale)"'
+PHASE_DESC=$(node "$HOME/.claude/get-shit-done/bin/gsd-tools.cjs" roadmap get-phase "${PHASE}" | jq -r '.section')
 ```
 
 Research prompt:
@@ -88,74 +187,59 @@ Research how to implement Phase {phase_number}: {phase_name}
 Answer: "What do I need to know to PLAN this phase well?"
 </objective>
 
-<phase_context>
-IMPORTANT: If CONTEXT.md exists below, it contains user decisions from /gsd:discuss-phase.
-- **Decisions** = Locked — research THESE deeply, no alternatives
-- **Claude's Discretion** = Freedom areas — research options, recommend
-- **Deferred Ideas** = Out of scope — ignore
-
-{context_content}
-</phase_context>
+<files_to_read>
+- {context_path} (USER DECISIONS from /gsd:discuss-phase)
+- {requirements_path} (Project requirements)
+- {state_path} (Project decisions and history)
+</files_to_read>
 
 <additional_context>
 **Phase description:** {phase_description}
-**Requirements:** {requirements}
-**Prior decisions:** {decisions}
+**Phase requirement IDs (MUST address):** {phase_req_ids}
+
+**Project instructions:** Read ./CLAUDE.md if exists — follow project-specific guidelines
+**Project skills:** Check .claude/skills/ or .agents/skills/ directory (if either exists) — read SKILL.md files, research should account for project skill patterns
 </additional_context>
 
 <output>
-Write to: {phase_dir}/{phase}-RESEARCH.md
+Write to: {phase_dir}/{phase_num}-RESEARCH.md
 </output>
 ```
 
 ```
 Task(
-  prompt="First, read /home/feanor/.claude/agents/gsd-phase-researcher.md for your role and instructions.\n\n" + research_prompt,
-  subagent_type="general-purpose",
+  prompt=research_prompt,
+  subagent_type="gsd-phase-researcher",
   model="{researcher_model}",
   description="Research Phase {phase}"
 )
 ```
 
-### Detect HANDOFF from Researcher
-
-After the researcher agent completes, check the response for `## HANDOFF` header:
-
-```javascript
-// In orchestrator implementation after Task() returns
-const { parseHandoffSignal } = require('../get-shit-done/lib/handoff-signaler');
-
-function detectHandoff(agentResponse) {
-  if (!agentResponse || typeof agentResponse !== 'string') {
-    return null;
-  }
-
-  // Check for HANDOFF header
-  if (!agentResponse.includes('## HANDOFF')) {
-    return null;
-  }
-
-  // Parse using existing function from handoff-signaler.js
-  const handoff = parseHandoffSignal(agentResponse);
-
-  if (!handoff) {
-    console.error('[orchestrator] HANDOFF signal detected but parsing failed');
-    return null;
-  }
-
-  return handoff;
-}
-```
-
-**If HANDOFF detected from researcher:**
-1. Parse handoff data: agentType, checkpointId, workSummary, pendingTasks, contextForResume
-2. Store for continuation spawning
-3. Continue to step 6 (check existing plans) — continuation will be spawned after research completes
-
 ### Handle Researcher Return
 
 - **`## RESEARCH COMPLETE`:** Display confirmation, continue to step 6
 - **`## RESEARCH BLOCKED`:** Display blocker, offer: 1) Provide context, 2) Skip research, 3) Abort
+
+## 5.5. Create Validation Strategy
+
+MANDATORY unless `nyquist_validation_enabled` is false.
+
+```bash
+grep -l "## Validation Architecture" "${PHASE_DIR}"/*-RESEARCH.md 2>/dev/null
+```
+
+**If found:**
+1. Read template: `~/.claude/get-shit-done/templates/VALIDATION.md`
+2. Write to `${PHASE_DIR}/${PADDED_PHASE}-VALIDATION.md` (use Write tool)
+3. Fill frontmatter: `{N}` → phase number, `{phase-slug}` → slug, `{date}` → current date
+4. Verify:
+```bash
+test -f "${PHASE_DIR}/${PADDED_PHASE}-VALIDATION.md" && echo "VALIDATION_CREATED=true" || echo "VALIDATION_CREATED=false"
+```
+5. If `VALIDATION_CREATED=false`: STOP — do not proceed to Step 6
+6. If `commit_docs`: `commit-docs "docs(phase-${PHASE}): add validation strategy"`
+
+**If not found:** Warn and continue — plans may fail Dimension 8.
 
 ## 6. Check Existing Plans
 
@@ -165,20 +249,34 @@ ls "${PHASE_DIR}"/*-PLAN.md 2>/dev/null
 
 **If exists:** Offer: 1) Add more plans, 2) View existing, 3) Replan from scratch.
 
-## 7. Use Context Files from INIT
+## 7. Use Context Paths from INIT
 
-All file contents are already loaded via `--include` in step 1 (`@` syntax doesn't work across Task() boundaries):
+Extract from INIT JSON:
 
 ```bash
-# Extract from INIT JSON (no need to re-read files)
-STATE_CONTENT=$(echo "$INIT" | jq -r '.state_content // empty')
-ROADMAP_CONTENT=$(echo "$INIT" | jq -r '.roadmap_content // empty')
-REQUIREMENTS_CONTENT=$(echo "$INIT" | jq -r '.requirements_content // empty')
-RESEARCH_CONTENT=$(echo "$INIT" | jq -r '.research_content // empty')
-VERIFICATION_CONTENT=$(echo "$INIT" | jq -r '.verification_content // empty')
-UAT_CONTENT=$(echo "$INIT" | jq -r '.uat_content // empty')
-CONTEXT_CONTENT=$(echo "$INIT" | jq -r '.context_content // empty')
+STATE_PATH=$(printf '%s\n' "$INIT" | jq -r '.state_path // empty')
+ROADMAP_PATH=$(printf '%s\n' "$INIT" | jq -r '.roadmap_path // empty')
+REQUIREMENTS_PATH=$(printf '%s\n' "$INIT" | jq -r '.requirements_path // empty')
+RESEARCH_PATH=$(printf '%s\n' "$INIT" | jq -r '.research_path // empty')
+VERIFICATION_PATH=$(printf '%s\n' "$INIT" | jq -r '.verification_path // empty')
+UAT_PATH=$(printf '%s\n' "$INIT" | jq -r '.uat_path // empty')
+CONTEXT_PATH=$(printf '%s\n' "$INIT" | jq -r '.context_path // empty')
 ```
+
+## 7.5. Verify Nyquist Artifacts
+
+Skip if `nyquist_validation_enabled` is false.
+
+```bash
+VALIDATION_EXISTS=$(ls "${PHASE_DIR}"/*-VALIDATION.md 2>/dev/null | head -1)
+```
+
+If missing and Nyquist enabled — ask user:
+1. Re-run: `/gsd:plan-phase {PHASE} --research`
+2. Disable Nyquist in config
+3. Continue anyway (plans fail Dimension 8)
+
+Proceed to Step 8 only if user selects 2 or 3.
 
 ## 8. Spawn gsd-planner Agent
 
@@ -198,20 +296,20 @@ Planner prompt:
 **Phase:** {phase_number}
 **Mode:** {standard | gap_closure}
 
-**Project State:** {state_content}
-**Roadmap:** {roadmap_content}
-**Requirements:** {requirements_content}
+<files_to_read>
+- {state_path} (Project State)
+- {roadmap_path} (Roadmap)
+- {requirements_path} (Requirements)
+- {context_path} (USER DECISIONS from /gsd:discuss-phase)
+- {research_path} (Technical Research)
+- {verification_path} (Verification Gaps - if --gaps)
+- {uat_path} (UAT Gaps - if --gaps)
+</files_to_read>
 
-**Phase Context:**
-IMPORTANT: If context exists below, it contains USER DECISIONS from /gsd:discuss-phase.
-- **Decisions** = LOCKED — honor exactly, do not revisit
-- **Claude's Discretion** = Freedom — make implementation choices
-- **Deferred Ideas** = Out of scope — do NOT include
+**Phase requirement IDs (every ID MUST appear in a plan's `requirements` field):** {phase_req_ids}
 
-{context_content}
-
-**Research:** {research_content}
-**Gap Closure (if --gaps):** {verification_content} {uat_content}
+**Project instructions:** Read ./CLAUDE.md if exists — follow project-specific guidelines
+**Project skills:** Check .claude/skills/ or .agents/skills/ directory (if either exists) — read SKILL.md files, plans should account for project skill rules
 </planning_context>
 
 <downstream_consumer>
@@ -234,21 +332,12 @@ Output consumed by /gsd:execute-phase. Plans need:
 
 ```
 Task(
-  prompt="First, read /home/feanor/.claude/agents/gsd-planner.md for your role and instructions.\n\n" + filled_prompt,
-  subagent_type="general-purpose",
+  prompt=filled_prompt,
+  subagent_type="gsd-planner",
   model="{planner_model}",
   description="Plan Phase {phase}"
 )
 ```
-
-### Detect HANDOFF from Planner
-
-After the planner agent completes, check the response for `## HANDOFF` header using the same `detectHandoff()` function as the researcher.
-
-**If HANDOFF detected from planner:**
-1. Parse handoff data
-2. Store for continuation spawning
-3. Continue to step 9 (handle planner return) — continuation will be spawned after planning completes
 
 ## 9. Handle Planner Return
 
@@ -267,10 +356,6 @@ Display banner:
 ◆ Spawning plan checker...
 ```
 
-```bash
-PLANS_CONTENT=$(cat "${PHASE_DIR}"/*-PLAN.md 2>/dev/null)
-```
-
 Checker prompt:
 
 ```markdown
@@ -278,16 +363,18 @@ Checker prompt:
 **Phase:** {phase_number}
 **Phase Goal:** {goal from ROADMAP}
 
-**Plans to verify:** {plans_content}
-**Requirements:** {requirements_content}
+<files_to_read>
+- {PHASE_DIR}/*-PLAN.md (Plans to verify)
+- {roadmap_path} (Roadmap)
+- {requirements_path} (Requirements)
+- {context_path} (USER DECISIONS from /gsd:discuss-phase)
+- {research_path} (Technical Research — includes Validation Architecture)
+</files_to_read>
 
-**Phase Context:**
-IMPORTANT: Plans MUST honor user decisions. Flag as issue if plans contradict.
-- **Decisions** = LOCKED — plans must implement exactly
-- **Claude's Discretion** = Freedom areas — plans can choose approach
-- **Deferred Ideas** = Out of scope — plans must NOT include
+**Phase requirement IDs (MUST ALL be covered):** {phase_req_ids}
 
-{context_content}
+**Project instructions:** Read ./CLAUDE.md if exists — verify plans honor project guidelines
+**Project skills:** Check .claude/skills/ or .agents/skills/ directory (if either exists) — verify plans account for project skill rules
 </verification_context>
 
 <expected_output>
@@ -318,10 +405,6 @@ Track `iteration_count` (starts at 1 after initial plan + check).
 
 Display: `Sending back to planner for revision... (iteration {N}/3)`
 
-```bash
-PLANS_CONTENT=$(cat "${PHASE_DIR}"/*-PLAN.md 2>/dev/null)
-```
-
 Revision prompt:
 
 ```markdown
@@ -329,12 +412,12 @@ Revision prompt:
 **Phase:** {phase_number}
 **Mode:** revision
 
-**Existing plans:** {plans_content}
-**Checker issues:** {structured_issues_from_checker}
+<files_to_read>
+- {PHASE_DIR}/*-PLAN.md (Existing plans)
+- {context_path} (USER DECISIONS from /gsd:discuss-phase)
+</files_to_read>
 
-**Phase Context:**
-Revisions MUST still honor user decisions.
-{context_content}
+**Checker issues:** {structured_issues_from_checker}
 </revision_context>
 
 <instructions>
@@ -346,21 +429,12 @@ Return what changed.
 
 ```
 Task(
-  prompt="First, read /home/feanor/.claude/agents/gsd-planner.md for your role and instructions.\n\n" + revision_prompt,
-  subagent_type="general-purpose",
+  prompt=revision_prompt,
+  subagent_type="gsd-planner",
   model="{planner_model}",
   description="Revise Phase {phase} plans"
 )
 ```
-
-### Detect HANDOFF from Revision Planner
-
-After the revision planner agent completes, check the response for `## HANDOFF` header.
-
-**If HANDOFF detected from revision planner:**
-1. Parse handoff data
-2. Store for continuation spawning
-3. Continue to spawn checker or handle max iterations — continuation will be spawned accordingly
 
 After planner returns -> spawn checker again (step 10), increment iteration_count.
 
@@ -372,232 +446,66 @@ Offer: 1) Force proceed, 2) Provide guidance and retry, 3) Abandon
 
 ## 13. Present Final Status
 
-Route to `<offer_next>`.
+Route to `<offer_next>` OR `auto_advance` depending on flags/config.
+
+## 14. Auto-Advance Check
+
+Check for auto-advance trigger:
+
+1. Parse `--auto` flag from $ARGUMENTS
+2. **Sync chain flag with intent** — if user invoked manually (no `--auto`), clear the ephemeral chain flag from any previous interrupted `--auto` chain. This does NOT touch `workflow.auto_advance` (the user's persistent settings preference):
+   ```bash
+   if [[ ! "$ARGUMENTS" =~ --auto ]]; then
+     node "$HOME/.claude/get-shit-done/bin/gsd-tools.cjs" config-set workflow._auto_chain_active false 2>/dev/null
+   fi
+   ```
+3. Read both the chain flag and user preference:
+   ```bash
+   AUTO_CHAIN=$(node "$HOME/.claude/get-shit-done/bin/gsd-tools.cjs" config-get workflow._auto_chain_active 2>/dev/null || echo "false")
+   AUTO_CFG=$(node "$HOME/.claude/get-shit-done/bin/gsd-tools.cjs" config-get workflow.auto_advance 2>/dev/null || echo "false")
+   ```
+
+**If `--auto` flag present OR `AUTO_CHAIN` is true OR `AUTO_CFG` is true:**
+
+Display banner:
+```
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ GSD ► AUTO-ADVANCING TO EXECUTE
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Plans ready. Launching execute-phase...
+```
+
+Launch execute-phase using the Skill tool to avoid nested Task sessions (which cause runtime freezes due to deep agent nesting):
+```
+Skill(skill="gsd:execute-phase", args="${PHASE} --auto --no-transition")
+```
+
+The `--no-transition` flag tells execute-phase to return status after verification instead of chaining further. This keeps the auto-advance chain flat — each phase runs at the same nesting level rather than spawning deeper Task agents.
+
+**Handle execute-phase return:**
+- **PHASE COMPLETE** → Display final summary:
+  ```
+  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+   GSD ► PHASE ${PHASE} COMPLETE ✓
+  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  Auto-advance pipeline finished.
+
+  Next: /gsd:discuss-phase ${NEXT_PHASE} --auto
+  ```
+- **GAPS FOUND / VERIFICATION FAILED** → Display result, stop chain:
+  ```
+  Auto-advance stopped: Execution needs review.
+
+  Review the output above and continue manually:
+  /gsd:execute-phase ${PHASE}
+  ```
+
+**If neither `--auto` nor config enabled:**
+Route to `<offer_next>` (existing behavior).
 
 </process>
-
-<step name="handoff_loop">
-**HANDOFF Loop for Continuation Agents**
-
-When an agent (researcher, planner, revision planner, or checker) returns a HANDOFF signal:
-
-1. **Parse HANDOFF signal** using `detectHandoff()` function:
-   - Extract agentType, checkpointId, workSummary, pendingTasks, contextForResume
-   - Store for continuation spawning
-
-2. **Spawn continuation agent** of the same type:
-
-   ```bash
-   # Load checkpoint context via init
-   INIT=$(node /home/feanor/.claude/get-shit-done/bin/gsd-tools.js init plan-phase "${PHASE}" --resume-checkpoint "${checkpointId}" --include state,roadmap,requirements,research,context)
-   ```
-
-   Parse JSON for: `checkpoint_data` with all resume fields.
-
-3. **Generate continuation prompt**:
-
-   ```markdown
-   <continuation_context>
-   You are resuming work from a previous {agentType} that hit token limits.
-
-   **Checkpoint ID:** {checkpointId}
-   **Reason:** {reason}
-
-   ### Work Summary
-   {workSummary}
-
-   ### Pending Tasks
-   {pendingTasks}
-
-   ### Context for Resume
-   ```json
-   {contextForResume}
-   ```
-
-   ### Decisions Made
-   {decisionsMade}
-   </continuation_context>
-
-   <resume_instructions>
-   1. Continue from exact state (no repeats)
-   2. Complete pending tasks from checkpoint
-   3. Check token budget before expensive operations
-   4. Write another checkpoint if approaching limit again
-   </resume_instructions>
-
-   <objective>
-   Continue the planning work from your checkpoint. Complete the research/planning/checking phase.
-   </objective>
-   ```
-
-4. **Spawn continuation agent**:
-
-   ```
-   Task(
-     subagent_type="{same agent type as original}",
-     model="{same model from checkpoint or config}",
-     prompt=continuation_prompt
-   )
-   ```
-
-5. **Track generation count**: Max 3 generations for planning agents. If exceeded, stop and require user intervention.
-
-**Agent-specific continuation patterns:**
-
-- **gsd-phase-researcher** → continuation researcher with same research prompt
-- **gsd-planner** → continuation planner with planning context
-- **gsd-plan-checker** → continuation checker with verification context
-- **revision planner** → continuation revision planner with issue context
-
-All continuation agents use the same model profile as the original agent.
-</step>
-
-<approval_workflow>
-**APPROVAL_REQUIRED Flow for Planning Agents**
-
-When a planning agent (researcher, planner, checker) returns an APPROVAL_REQUIRED signal:
-
-**1. Detect approval signal:**
-
-```javascript
-const { parseApprovalSignal } = require('../get-shit-done/lib/handoff-signaler');
-
-function detectApprovalRequired(agentResponse) {
-  if (!agentResponse || typeof agentResponse !== 'string') {
-    return null;
-  }
-
-  if (!agentResponse.includes('## APPROVAL_REQUIRED')) {
-    return null;
-  }
-
-  const approval = parseApprovalSignal(agentResponse);
-  if (!approval) {
-    console.error('[orchestrator] APPROVAL_REQUIRED signal detected but parsing failed');
-    return null;
-  }
-
-  return approval;
-}
-```
-
-**2. Present approval to user:**
-
-```markdown
-## Approval Required: {type}
-
-**Phase:** {phase}
-**Thread:** {thread_id}
-
-{context_section}
-
-### Action Required
-{action_required_section}
-```
-
-**3. Process user response:**
-
-```javascript
-const { resumeFromApproval } = require('../lib/thread-manager');
-const result = resumeFromApproval(cwd, approval.threadId, approval.approvalId, userResponse);
-```
-
-**4. Spawn continuation agent:**
-
-Continuation agent receives approval context and continues from checkpoint.
-</approval_workflow>
-
-<checkpoint_verification>
-
-## Checkpoint Verification for Planning Context
-
-When loading planning checkpoints for resumption (e.g., after approval or handoff), verify the checkpoint state to ensure planning decisions and context files are still valid.
-
-### When Planning Agents Use Verification
-
-Planning checkpoints should be verified when:
-1. **After approval workflow** - Resume planner with user's decision
-2. **After revision handoff** - Continue revision with issue context
-3. **When spawning continuation planner** - Ensure planning context is current
-
-### Verification for Planning
-
-Planning checkpoints typically include:
-- **Decisions made** - Planning choices that may reference CONTEXT.md decisions
-- **Context files** - CONTEXT.md, ROADMAP.md, STATE.md content
-- **Partial plans** - PLAN.md files being drafted
-
-State drift in planning context can lead to:
-- Plans based on outdated user decisions
-- Planning conflicts with current CONTEXT.md
-- Lost work if files were modified externally
-
-### Verification Pattern
-
-```javascript
-const { loadCheckpoint, CheckpointVerificationError } = require('../get-shit-done/lib/checkpoint-loader');
-
-async function resumePlanningAgent(checkpointId) {
-  try {
-    // Verify planning checkpoint before resuming
-    const checkpoint = await loadCheckpoint(cwd, checkpointId);
-
-    // State verified - safe to resume planner
-    return spawnPlannerContinuation(checkpoint);
-  } catch (err) {
-    if (err.name === 'CheckpointVerificationError') {
-      console.error('Planning checkpoint state drift detected:');
-      console.error('  Files changed:', err.mismatches.filter(m => m.type === 'file').length);
-      console.error('  Git state changed:', err.mismatches.some(m => m.type === 'git'));
-
-      // Planning-specific handling:
-      // - If CONTEXT.md changed: Re-run planner from scratch with new context
-      // - If partial plan files changed: May need manual merge
-      // - If git state drifted: Check for conflicting commits
-
-      throw new Error(`Cannot resume planning: ${err.message}`);
-    }
-    throw err;
-  }
-}
-```
-
-### Planning-Specific Error Messages
-
-When verification fails during planning:
-
-```javascript
-// Example: CONTEXT.md changed since checkpoint
-if (mismatch.type === 'file' && mismatch.path.includes('CONTEXT.md')) {
-  console.error('CONTEXT.md has changed since planning checkpoint was created.');
-  console.error('Planning decisions may be based on outdated user input.');
-  console.error('Options:');
-  console.error('  1. Re-run /gsd:plan-phase with current CONTEXT.md');
-  console.error('  2. Review and merge changes manually');
-  console.error('  3. Repair checkpoint if changes are compatible');
-}
-```
-
-### CLI for Planning Checkpoints
-
-```bash
-# Verify planning checkpoint
-node /home/feanor/Projects/get-shit-done/bin/gsd-tools.js checkpoint verify <checkpoint-id>
-
-# List planning checkpoints with status
-node /home/feanor/Projects/get-shit-done/bin/gsd-tools.js checkpoint list-status --agent-id <planner-agent-id>
-
-# Repair if changes are acceptable
-GSD_AUTO_REPAIR=1 node /home/feanor/Projects/get-shit-done/bin/gsd-tools.js checkpoint repair <checkpoint-id>
-```
-
-### loadCheckpoint vs loadCheckpointRaw
-
-For planning workflows:
-- **loadCheckpoint** (with verification): Use when resuming planner after user action
-- **loadCheckpointRaw**: Use when inspecting checkpoint for diagnostic purposes
-
-</checkpoint_verification>
 
 <offer_next>
 Output this markdown directly (not as a code block):

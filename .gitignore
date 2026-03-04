@@ -12,6 +12,9 @@ commands.html
 hooks/dist/
 hooks/
 
+# Coverage artifacts
+coverage/
+
 # Animation assets
 animation/
 *.gif
@@ -20,6 +23,13 @@ animation/
 reports/
 RAILROAD_ARCHITECTURE.md
 .planning/
+analysis/
+docs/GSD-MASTER-ARCHITECTURE.md
+docs/GSD-RUST-IMPLEMENTATION-GUIDE.md
+docs/GSD-SYSTEM-SPECIFICATION.md
+gaps.md
+improve.md
+philosophy.md
 
 # Examples and scripts (not needed for graph indexing)
 examples/

@@ -23,7 +23,12 @@
     "llmgrep",
     "mirage",
     "forge",
-    "handoff"
+    "handoff",
+    "spec-driven-development",
+    "gemini",
+    "gemini-cli",
+    "codex",
+    "codex-cli"
   ],
   "author": "Based on GSD by TÂCHES",
   "license": "MIT",
@@ -44,11 +49,13 @@
     "better-sqlite3": "^12.4.1"
   },
   "devDependencies": {
+    "c8": "^11.0.0",
     "esbuild": "^0.24.0"
   },
   "scripts": {
     "build:hooks": "node scripts/build-hooks.js",
     "prepublishOnly": "npm run build:hooks",
-    "test": "node get-shit-done/lib/forge-service.test.js && node get-shit-done/lib/smart-context.test.js && node get-shit-done/lib/checkpoint-loader-smart.test.js"
+    "test": "node scripts/run-tests.cjs",
+    "test:coverage": "c8 --check-coverage --lines 70 --reporter text --include 'get-shit-done/bin/lib/*.cjs' --exclude 'tests/**' --all node scripts/run-tests.cjs"
   }
 }
